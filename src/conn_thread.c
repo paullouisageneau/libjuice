@@ -112,7 +112,7 @@ int conn_thread_process(juice_agent_t *agent, struct pollfd *pfd) {
 int conn_thread_recv(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 	JLOG_VERBOSE("Receiving datagram");
 	int len;
-	while ((len = udp_recvfrom(sock, buffer, size, src)) == 0) {
+	while ((len = udp_recvfrom(sock, buffer, size, src, NULL)) == 0) {
 		// Empty datagram (used to interrupt)
 	}
 
@@ -260,7 +260,7 @@ int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char 
 
 	JLOG_VERBOSE("Sending datagram, size=%d", size);
 
-	int ret = udp_sendto_family(conn_impl->sock, conn_impl->sock_family, data, size, dst);
+	int ret = udp_sendto_from(conn_impl->sock, conn_impl->sock_family, data, size, dst, NULL);
 	if (ret < 0) {
 		ret = -sockerrno;
 		if (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK)
