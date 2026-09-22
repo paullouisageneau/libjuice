@@ -51,7 +51,7 @@ int test_remote_description_early_stun(void) {
 	source.len = sizeof(address);
 	source.socktype = SOCK_DGRAM;
 
-	(void)agent_input(agent, packet, (size_t)size, &source, NULL);
+	(void)agent_input(agent, packet, (size_t)size, &source, NULL, NULL);
 	bool const learned = agent->remote.candidates_count == 1 &&
 	                     agent->candidate_pairs_count == 1 && agent->entries_count == 1 &&
 	                     agent->remote.candidates[0].type == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&

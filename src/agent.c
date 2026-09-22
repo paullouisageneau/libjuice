@@ -78,6 +78,47 @@ static bool entry_is_tcp(agent_stun_entry_t *entry) {
 	return (entry->pair && entry->pair->remote->transport != ICE_CANDIDATE_TRANSPORT_UDP);
 }
 
+static const addr_record_t *entry_local(agent_stun_entry_t *entry) {
+	return atomic_load(&entry->local_pinned) ? &entry->local : NULL;
+}
+
+static void entry_pin_local(agent_stun_entry_t *entry, const addr_record_t *local) {
+#if defined(JUICE_DISABLE_ADDRESS_PINNING) && JUICE_DISABLE_ADDRESS_PINNING
+	(void)entry;
+	(void)local;
+#else
+	// Written once, as agent_send() reads it without locking
+	if (atomic_load(&entry->local_pinned))
+		return;
+
+	// Only an IPv6 source can be chosen when sending
+	if (!local || local->addr.ss_family != AF_INET6)
+		return;
+
+	entry->local = *local;
+	atomic_store(&entry->local_pinned, true);
+
+	if (JLOG_DEBUG_ENABLED) {
+		char local_str[ADDR_MAX_STRING_LEN];
+		addr_record_to_string(local, local_str, ADDR_MAX_STRING_LEN);
+		JLOG_DEBUG("Pinned local address %s", local_str);
+	}
+#endif
+}
+
+static const ice_candidate_t *find_local_host_candidate(juice_agent_t *agent,
+                                                        const addr_record_t *record) {
+	for (int i = 0; i < agent->local.candidates_count; ++i) {
+		const ice_candidate_t *candidate = agent->local.candidates + i;
+		if (candidate->type == ICE_CANDIDATE_TYPE_HOST &&
+		    candidate->transport == ICE_CANDIDATE_TRANSPORT_UDP &&
+		    addr_record_is_equal(&candidate->resolved, record, false))
+			return candidate;
+	}
+
+	return NULL;
+}
+
 juice_agent_t *agent_create(const juice_config_t *config) {
 	JLOG_VERBOSE("Creating agent");
 
@@ -689,12 +730,13 @@ int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
 		return ret;
 	}
 
-	return agent_direct_send(agent, &selected_entry->record, data, size, ds);
+	return agent_direct_send(agent, &selected_entry->record, entry_local(selected_entry), data,
+	                         size, ds);
 }
 
-int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-                      int ds) {
-	return conn_send(agent, dst, data, size, ds);
+int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const addr_record_t *local,
+                      const char *data, size_t size, int ds) {
+	return conn_send(agent, dst, local, data, size, ds);
 }
 
 int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *dst,
@@ -729,7 +771,7 @@ int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr
 		return -1;
 	}
 
-	return agent_direct_send(agent, &entry->record, buffer, size, ds);
+	return agent_direct_send(agent, &entry->record, NULL, buffer, size, ds);
 }
 
 int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *record,
@@ -755,7 +797,7 @@ int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const ad
 		return -1;
 	}
 
-	return agent_direct_send(agent, &entry->record, buffer, len, ds);
+	return agent_direct_send(agent, &entry->record, NULL, buffer, len, ds);
 }
 
 juice_state_t agent_get_state(juice_agent_t *agent) {
@@ -774,8 +816,15 @@ int agent_get_selected_candidate_pair(juice_agent_t *agent, ice_candidate_t *loc
 		return -1;
 	}
 
-	if (local)
-		*local = pair->local ? *pair->local : agent->local.candidates[0];
+	if (local) {
+		agent_stun_entry_t *entry = atomic_load(&agent->selected_entry);
+		const addr_record_t *pinned = entry && entry->pair == pair ? entry_local(entry) : NULL;
+		const ice_candidate_t *candidate = pinned ? find_local_host_candidate(agent, pinned) : NULL;
+		if (!candidate)
+			candidate = pair->local ? pair->local : agent->local.candidates;
+
+		*local = *candidate;
+	}
 	if (remote)
 		*remote = *pair->remote;
 
@@ -787,8 +836,9 @@ int agent_conn_update(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	return agent_bookkeeping(agent, next_timestamp);
 }
 
-int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src) {
-	agent_input(agent, buf, len, src, NULL);
+int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
+                    const addr_record_t *local) {
+	agent_input(agent, buf, len, src, local, NULL);
 	return 0; // ignore errors
 }
 
@@ -799,7 +849,7 @@ int agent_conn_fail(juice_agent_t *agent) {
 }
 
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
-                const addr_record_t *relayed) {
+                const addr_record_t *local, const addr_record_t *relayed) {
 	JLOG_VERBOSE("Received datagram, size=%d", len);
 
 	if (agent->state == JUICE_STATE_DISCONNECTED || agent->state == JUICE_STATE_GATHERING)
@@ -822,7 +872,7 @@ int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t
 			JLOG_ERROR("STUN message reading failed");
 			return -1;
 		}
-		return agent_dispatch_stun(agent, buf, len, &msg, src, relayed);
+		return agent_dispatch_stun(agent, buf, len, &msg, src, local, relayed);
 	}
 
 	if (JLOG_DEBUG_ENABLED) {
@@ -1359,7 +1409,8 @@ int agent_verify_credentials(juice_agent_t *agent, const agent_stun_entry_t *ent
 }
 
 int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
-                        const addr_record_t *src, const addr_record_t *relayed) {
+                        const addr_record_t *src, const addr_record_t *local,
+                        const addr_record_t *relayed) {
 	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
 		JLOG_VERBOSE("STUN message is from the remote peer");
 		// Verify the message now
@@ -1402,7 +1453,7 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
 			JLOG_WARN("Missing integrity in STUN Binding message from remote peer, ignoring");
 			return -1;
 		}
-		return agent_process_stun_binding(agent, msg, entry, src, relayed);
+		return agent_process_stun_binding(agent, msg, entry, src, local, relayed);
 
 	case STUN_METHOD_ALLOCATE:
 	case STUN_METHOD_REFRESH:
@@ -1438,7 +1489,7 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
 
 int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
                                agent_stun_entry_t *entry, const addr_record_t *src,
-                               const addr_record_t *relayed) {
+                               const addr_record_t *local, const addr_record_t *relayed) {
 
 	switch (msg->msg_class) {
 	case STUN_CLASS_REQUEST: {
@@ -1595,6 +1646,9 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 			if (!pair->local && msg->mapped.len)
 				pair->local = ice_find_candidate_from_addr(&agent->local, &msg->mapped,
 				                                           ICE_CANDIDATE_TYPE_UNKNOWN);
+
+			// The response comes back to the address the check left from
+			entry_pin_local(entry, local);
 
 			// Update consent timestamp
 			pair->consent_expiry = current_timestamp() + CONSENT_TIMEOUT;
@@ -1798,7 +1852,7 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 	}
 
 	// Direct send
-	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
+	int ret = agent_direct_send(agent, &entry->record, entry_local(entry), buffer, size, 0);
 	if (ret < 0) {
 		if (ret == -SENETUNREACH)
 			JLOG_INFO("STUN binding failed: Network unreachable");
@@ -2036,7 +2090,7 @@ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entr
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, 0) < 0) {
+	if (agent_direct_send(agent, &entry->record, NULL, buffer, size, 0) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
@@ -2133,7 +2187,7 @@ int agent_send_turn_create_permission_request(juice_agent_t *agent, agent_stun_e
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	if (agent_direct_send(agent, &entry->record, NULL, buffer, size, ds) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
@@ -2241,7 +2295,7 @@ int agent_send_turn_channel_bind_request(juice_agent_t *agent, agent_stun_entry_
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	if (agent_direct_send(agent, &entry->record, NULL, buffer, size, ds) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
@@ -2269,7 +2323,7 @@ int agent_process_turn_data(juice_agent_t *agent, const stun_message_t *msg,
 		return -1;
 	}
 	const addr_record_t *peer = msg->peers;
-	return agent_input(agent, (char *)msg->data, msg->data_size, peer, &entry->relayed);
+	return agent_input(agent, (char *)msg->data, msg->data_size, peer, NULL, &entry->relayed);
 }
 
 int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, char *buf,
@@ -2296,7 +2350,7 @@ int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, 
 		return -1;
 	}
 
-	return agent_input(agent, buf, length, &src, &entry->relayed);
+	return agent_input(agent, buf, length, &src, NULL, &entry->relayed);
 }
 
 int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record) {
