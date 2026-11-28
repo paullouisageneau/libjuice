@@ -102,6 +102,8 @@ typedef struct agent_turn_state {
 	turn_map_t map;
 	stun_credentials_t credentials;
 	const char *password;
+	bool sent_with_credentials; // Whether a request has been sent with the current credentials
+	int auth_retries; // 401s with an unchanged nonce received after that
 } agent_turn_state_t;
 
 typedef struct agent_stun_entry {
