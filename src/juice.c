@@ -15,6 +15,7 @@
 #include "server.h"
 #endif
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -92,12 +93,29 @@ JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, siz
 	if (!agent || (!data && size))
 		return JUICE_ERR_INVALID;
 
-	int ret = agent_send(agent, data, size, ds);
-	if(ret >= 0)
-		return JUICE_ERR_SUCCESS;
-	if(ret == -SEAGAIN || ret == -SEWOULDBLOCK)
+	juice_datagram_t datagram = {data, size, ds};
+	int ret = juice_send_batch(agent, &datagram, 1);
+	return ret == 1 ? JUICE_ERR_SUCCESS : ret;
+}
+
+JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *datagrams,
+                                  size_t count) {
+	if (!agent || (!datagrams && count) || count > INT_MAX)
+		return JUICE_ERR_INVALID;
+
+	for (size_t i = 0; i < count; ++i)
+		if (!datagrams[i].data && datagrams[i].size)
+			return JUICE_ERR_INVALID;
+
+	if (count == 0)
+		return 0;
+
+	int ret = agent_send(agent, datagrams, count);
+	if (ret > 0)
+		return ret;
+	if (ret == -SEAGAIN || ret == -SEWOULDBLOCK)
 		return JUICE_ERR_AGAIN;
-	if(ret == -SEMSGSIZE)
+	if (ret == -SEMSGSIZE)
 		return JUICE_ERR_TOO_LARGE;
 	return JUICE_ERR_FAILED;
 }

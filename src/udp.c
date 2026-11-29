@@ -6,6 +6,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // for sendmmsg()
+#endif
+
 #include "udp.h"
 #include "addr.h"
 #include "log.h"
@@ -16,6 +20,50 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <mswsock.h> // for WSA_CMSG_* macros with MinGW
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
+// Maximum total size of a buffer split into datagrams by UDP Send Offload
+#define UDP_USO_MAX_SIZE 65000
+#endif
+
+// HAVE_SENDMMSG may be defined by the build system
+#ifndef HAVE_SENDMMSG
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#define HAVE_SENDMMSG 1
+#else
+#define HAVE_SENDMMSG 0
+#endif
+#endif
+
+// On Linux, the Differentiated Services field can be set per datagram with IP_TOS or IPV6_TCLASS
+// control messages, otherwise it has to be set on the socket with setsockopt()
+#ifdef __linux__
+#define UDP_DS_CMSG 1
+#else
+#define UDP_DS_CMSG 0
+#endif
+
+// On Linux 4.18 and later, UDP Generic Segmentation Offload (GSO) allows sending a buffer which is
+// split by the stack into datagrams of the same size, except the last one which may be shorter,
+// when the UDP_SEGMENT control message is passed
+#if defined(__linux__) && !defined(NO_GSO)
+#define UDP_GSO 1
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103 // from <linux/udp.h>
+#endif
+// UDP_MAX_SEGMENTS before Linux 6.9, it is 128 since then
+#define UDP_GSO_MAX_SEGMENTS 64
+// Before Linux 5.19, the IP and UDP headers are counted in the limit of UDP_MAX_SEGMENTS segments
+#define UDP_GSO_HEADERS_SIZE 48 // IPv6 and UDP headers
+// Maximum total size of a buffer split into datagrams, the limit is 65507 bytes for IPv4
+#define UDP_GSO_MAX_SIZE 65000
+#else
+#define UDP_GSO 0
+#endif
 
 static struct addrinfo *find_family(struct addrinfo *ai_list, int family) {
 	struct addrinfo *ai = ai_list;
@@ -206,24 +254,467 @@ int udp_recvfrom(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 	}
 }
 
+// Return dst, or tmp set to dst mapped to IPv4-mapped IPv6 if the socket requires it
+static const addr_record_t *map_dst(socket_t sock, int sock_family, const addr_record_t *dst,
+                                    addr_record_t *tmp) {
+#ifndef __linux__
+	if (sock_family == AF_UNSPEC)
+		sock_family = udp_get_family(sock);
+
+	if (sock_family == AF_INET6) {
+		*tmp = *dst;
+		addr_map_inet6_v4mapped(&tmp->addr, &tmp->len);
+		return tmp;
+	}
+#else
+	(void)sock;
+	(void)sock_family;
+	(void)tmp;
+#endif
+	return dst;
+}
+
+// Send a single datagram with sendto(), dst must already be mapped for the socket
+static int send_single(socket_t sock, const juice_datagram_t *datagram, const addr_record_t *dst) {
+#ifdef _WIN32
+	return sendto(sock, datagram->data, (int)datagram->size, 0, (const struct sockaddr *)&dst->addr,
+	              dst->len);
+#else
+	return sendto(sock, datagram->data, datagram->size, 0, (const struct sockaddr *)&dst->addr,
+	              dst->len);
+#endif
+}
+
 int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t *dst) {
 	return udp_sendto_family(sock, AF_UNSPEC, data, size, dst);
 }
 
 int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
                       const addr_record_t *dst) {
-#ifndef __linux__
-	if (sock_family == AF_UNSPEC)
-		sock_family = udp_get_family(sock);
+	juice_datagram_t datagram = {data, size, 0};
+	addr_record_t tmp;
+	return send_single(sock, &datagram, map_dst(sock, sock_family, dst, &tmp));
+}
 
-	addr_record_t tmp = *dst;
-	if (sock_family == AF_INET6)
-		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
+#ifdef _WIN32
 
-	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+// WSASendMsg() sends a single datagram per call, so there is no direct equivalent to sendmmsg().
+// However, since Windows 10 version 2004, UDP Send Offload (USO) allows sending a buffer which is
+// split by the stack into datagrams of the same size, except the last one which may be shorter,
+// when the UDP_SEND_MSG_SIZE control message is passed. Segmentation is performed in software when
+// the network interface does not support the offload, for instance on loopback.
+
+#ifndef NO_USO
+static atomic(int) uso_state = 0; // 0 if unknown, 1 if available, -1 if unavailable
 #else
-	(void)sock_family;
-	return sendto(sock, data, size, 0, (const struct sockaddr *)&dst->addr, dst->len);
+static atomic(int) uso_state = -1; // disabled at build time
+#endif
+
+static bool is_uso_available(socket_t sock) {
+	int state = atomic_load(&uso_state);
+	if (state == 0) {
+		DWORD value = 0;
+		int len = sizeof(value);
+		state =
+		    getsockopt(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&value, &len) == 0 ? 1 : -1;
+		JLOG_DEBUG("UDP Send Offload is %s", state > 0 ? "available" : "not available");
+		atomic_store(&uso_state, state);
+	}
+	return state > 0;
+}
+
+// Send datagrams of size segment_size, except the last one which may be shorter, in one call
+static int send_uso(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                    DWORD segment_size, const addr_record_t *dst) {
+	assert(count <= UDP_BATCH_MAX);
+	WSABUF wsabufs[UDP_BATCH_MAX];
+	for (size_t i = 0; i < count; ++i) {
+		wsabufs[i].buf = (CHAR *)datagrams[i].data;
+		wsabufs[i].len = (ULONG)datagrams[i].size;
+	}
+
+	union {
+		WSACMSGHDR header; // for alignment
+		char buf[WSA_CMSG_SPACE(sizeof(DWORD))];
+	} control;
+	memset(&control, 0, sizeof(control));
+
+	WSAMSG msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.name = (LPSOCKADDR)&dst->addr;
+	msg.namelen = dst->len;
+	msg.lpBuffers = wsabufs;
+	msg.dwBufferCount = (ULONG)count;
+	msg.Control.buf = control.buf;
+	msg.Control.len = sizeof(control.buf);
+
+	WSACMSGHDR *cmsg = WSA_CMSG_FIRSTHDR(&msg);
+	cmsg->cmsg_level = IPPROTO_UDP;
+	cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
+	cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+	memcpy(WSA_CMSG_DATA(cmsg), &segment_size, sizeof(segment_size));
+
+	DWORD sent = 0;
+	return WSASendMsg(sock, &msg, 0, &sent, NULL, NULL) == 0 ? 0 : -1;
+}
+
+// Send 1 to UDP_BATCH_MAX datagrams, dst must already be mapped for the socket
+static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                          const addr_record_t *dst) {
+	size_t i = 0;
+	while (i < count) {
+		// Find the longest run of datagrams which can be sent with USO
+		size_t segment_size = datagrams[i].size;
+		size_t j = i + 1;
+		if (segment_size > 0 && is_uso_available(sock)) {
+			size_t total = segment_size;
+			while (j < count && datagrams[j].size == segment_size &&
+			       total + segment_size <= UDP_USO_MAX_SIZE) {
+				total += segment_size;
+				++j;
+			}
+			// The last datagram may be shorter
+			if (j < count && datagrams[j].size > 0 && datagrams[j].size < segment_size &&
+			    total + datagrams[j].size <= UDP_USO_MAX_SIZE) {
+				total += datagrams[j].size;
+				++j;
+			}
+		}
+
+		if (j - i == 1) {
+			if (send_single(sock, datagrams + i, dst) < 0)
+				break;
+
+			++i;
+			continue;
+		}
+
+		if (send_uso(sock, datagrams + i, j - i, (DWORD)segment_size, dst) < 0) {
+			int err = sockerrno;
+			if (err != WSAEINVAL && err != WSAEOPNOTSUPP && err != WSAENOPROTOOPT)
+				break;
+
+			// The error might be caused by USO, check if a single datagram can be sent
+			if (send_single(sock, datagrams + i, dst) < 0)
+				break;
+
+			JLOG_INFO("UDP Send Offload failed, errno=%d, disabling it", err);
+			atomic_store(&uso_state, -1);
+			++i;
+			continue;
+		}
+
+		i = j;
+	}
+	return i > 0 ? (int)i : -1; // count > 0
+}
+
+#else // POSIX
+
+#if HAVE_SENDMMSG || UDP_DS_CMSG
+
+#if HAVE_SENDMMSG
+typedef struct mmsghdr udp_mmsghdr_t;
+static atomic(bool) sendmmsg_unavailable = false;
+#else
+typedef struct {
+	struct msghdr msg_hdr;
+	unsigned int msg_len;
+} udp_mmsghdr_t;
+#endif
+
+static int send_messages(socket_t sock, udp_mmsghdr_t *msgs, size_t count) {
+#if HAVE_SENDMMSG
+	if (!atomic_load(&sendmmsg_unavailable)) {
+		int ret = sendmmsg(sock, msgs, (unsigned int)count, 0);
+		if (ret >= 0 || sockerrno != ENOSYS)
+			return ret;
+
+		JLOG_INFO("sendmmsg is not available, falling back to sendmsg");
+		atomic_store(&sendmmsg_unavailable, true);
+	}
+#endif
+	for (size_t i = 0; i < count; ++i)
+		if (sendmsg(sock, &msgs[i].msg_hdr, 0) < 0)
+			return i > 0 ? (int)i : -1;
+
+	return (int)count;
+}
+
+// Whether the Differentiated Services field of the datagram is set with a control message
+static bool has_ds_control(const juice_datagram_t *datagram) {
+#if UDP_DS_CMSG
+	return datagram->ds > 0 && datagram->ds <= 0xFF;
+#else
+	(void)datagram;
+	return false;
+#endif
+}
+
+#if UDP_GSO
+static atomic(int) gso_state = 0; // 0 if unknown, 1 if available, -1 if unavailable
+
+static bool is_gso_available(socket_t sock) {
+	int state = atomic_load(&gso_state);
+	if (state == 0) {
+		// Before Linux 4.18, the UDP_SEGMENT control message is silently ignored and the buffer
+		// would be sent as a single datagram, so check that the socket option is known
+		int value = 0;
+		socklen_t len = sizeof(value);
+		state = getsockopt(sock, IPPROTO_UDP, UDP_SEGMENT, &value, &len) == 0 ? 1 : -1;
+		JLOG_DEBUG("UDP Generic Segmentation Offload is %s",
+		           state > 0 ? "available" : "not available");
+		atomic_store(&gso_state, state);
+	}
+	return state > 0;
+}
+
+static bool is_gso_error(int err) {
+	// EINVAL or EMSGSIZE if the segment size is larger than the path MTU, EIO if the device does
+	// not support checksum offload before Linux 6.11
+	return err == EINVAL || err == EMSGSIZE || err == EIO || err == ENOPROTOOPT ||
+	       err == EOPNOTSUPP;
+}
+
+static int get_ds_control(const juice_datagram_t *datagram) {
+	return has_ds_control(datagram) ? datagram->ds : 0;
+}
+
+// Return the number of datagrams at the start of the array which can be sent as a single GSO
+// message: datagrams of the same size, except the last one which may be shorter, with the same
+// Differentiated Services field
+static size_t find_gso_run(const juice_datagram_t *datagrams, size_t count) {
+	size_t segment_size = datagrams[0].size;
+	int ds = get_ds_control(datagrams);
+	if (count > UDP_GSO_MAX_SEGMENTS)
+		count = UDP_GSO_MAX_SEGMENTS;
+
+	size_t total = segment_size;
+	size_t n = 1;
+	while (n < count) {
+		size_t size = datagrams[n].size;
+		if (size == 0 || size > segment_size || get_ds_control(datagrams + n) != ds ||
+		    total + size > UDP_GSO_MAX_SIZE ||
+		    total + size + UDP_GSO_HEADERS_SIZE > segment_size * UDP_GSO_MAX_SEGMENTS)
+			break;
+
+		total += size;
+		++n;
+		if (size < segment_size) // the shorter datagram must be the last one
+			break;
+	}
+	return n;
+}
+#endif
+
+#if UDP_DS_CMSG
+typedef union {
+	struct cmsghdr header; // for alignment
+#if UDP_GSO
+	char buf[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(uint16_t))];
+#else
+	char buf[CMSG_SPACE(sizeof(int))];
+#endif
+} udp_control_t;
+#endif
+
+typedef struct udp_messages {
+	udp_mmsghdr_t msgs[UDP_BATCH_MAX];
+	size_t counts[UDP_BATCH_MAX]; // number of datagrams of each message
+	struct iovec iovs[UDP_BATCH_MAX];
+#if UDP_DS_CMSG
+	udp_control_t controls[UDP_BATCH_MAX];
+#endif
+} udp_messages_t;
+
+// Prepare messages to send datagrams, each message carries a single datagram, or a run of datagrams
+// segmented by the stack if use_gso is true. Returns the number of messages.
+static size_t prepare_messages(const juice_datagram_t *datagrams, size_t count,
+                               const addr_record_t *dst, bool use_gso, udp_messages_t *messages) {
+	udp_mmsghdr_t *msgs = messages->msgs;
+	struct iovec *iovs = messages->iovs;
+#if UDP_DS_CMSG
+	// IPv4 destinations, including IPv4-mapped ones, take IP_TOS, IPv6 ones take IPV6_TCLASS
+	bool ipv4 = dst->addr.ss_family == AF_INET ||
+	            (dst->addr.ss_family == AF_INET6 &&
+	             IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)&dst->addr)->sin6_addr));
+#endif
+#if !UDP_GSO
+	(void)use_gso;
+#endif
+
+	memset(msgs, 0, count * sizeof(*msgs));
+	size_t i = 0;
+	size_t m = 0;
+	while (i < count) {
+		const juice_datagram_t *datagram = datagrams + i;
+		size_t n = 1;
+#if UDP_GSO
+		if (use_gso)
+			n = find_gso_run(datagram, count - i);
+#endif
+		for (size_t j = 0; j < n; ++j) {
+			iovs[i + j].iov_base = (void *)datagram[j].data;
+			iovs[i + j].iov_len = datagram[j].size;
+		}
+
+		struct msghdr *hdr = &msgs[m].msg_hdr;
+		hdr->msg_name = (void *)&dst->addr;
+		hdr->msg_namelen = dst->len;
+		hdr->msg_iov = iovs + i;
+		hdr->msg_iovlen = n;
+
+#if UDP_DS_CMSG
+		char *buf = messages->controls[m].buf;
+		size_t len = 0;
+		if (has_ds_control(datagram)) {
+			int ds = datagram->ds;
+			struct cmsghdr *cmsg = (struct cmsghdr *)(buf + len);
+			memset(cmsg, 0, CMSG_SPACE(sizeof(int)));
+			cmsg->cmsg_level = ipv4 ? IPPROTO_IP : IPPROTO_IPV6;
+			cmsg->cmsg_type = ipv4 ? IP_TOS : IPV6_TCLASS;
+			cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(cmsg), &ds, sizeof(int));
+			len += CMSG_SPACE(sizeof(int));
+		}
+#if UDP_GSO
+		if (n > 1) {
+			// The kernel requires the segment size to be exactly an unsigned 16-bit integer
+			uint16_t segment_size = (uint16_t)datagram->size;
+			struct cmsghdr *cmsg = (struct cmsghdr *)(buf + len);
+			memset(cmsg, 0, CMSG_SPACE(sizeof(uint16_t)));
+			cmsg->cmsg_level = IPPROTO_UDP;
+			cmsg->cmsg_type = UDP_SEGMENT;
+			cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+			memcpy(CMSG_DATA(cmsg), &segment_size, sizeof(uint16_t));
+			len += CMSG_SPACE(sizeof(uint16_t));
+		}
+#endif
+		if (len > 0) {
+			hdr->msg_control = buf;
+			hdr->msg_controllen = len;
+		}
+#endif
+		messages->counts[m++] = n;
+		i += n;
+	}
+	return m;
+}
+
+// Send 1 to UDP_BATCH_MAX datagrams, dst must already be mapped for the socket
+static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                          const addr_record_t *dst) {
+	// A single datagram which needs no control message is sent with sendto(), which is cheaper
+	if (count == 1 && !has_ds_control(datagrams))
+		return send_single(sock, datagrams, dst) < 0 ? -1 : 1;
+
+	udp_messages_t messages;
+	const size_t *counts = messages.counts;
+#if UDP_GSO
+	bool use_gso = count > 1 && is_gso_available(sock);
+	int gso_err = 0; // error returned for a GSO message, which is then sent without GSO
+#else
+	bool use_gso = false;
+#endif
+
+	size_t sent = 0;
+	while (sent < count) {
+		size_t msgs_count =
+		    prepare_messages(datagrams + sent, count - sent, dst, use_gso, &messages);
+		int ret = send_messages(sock, messages.msgs, msgs_count);
+		if (ret < 0) {
+#if UDP_GSO
+			int err = sockerrno;
+			if (counts[0] > 1 && is_gso_error(err)) {
+				use_gso = false;
+				gso_err = err;
+				continue;
+			}
+#endif
+			break;
+		}
+
+#if UDP_GSO
+		if (gso_err != 0 && ret > 0) {
+			// The datagram could be sent without GSO, so it was the cause of the error
+			JLOG_INFO("UDP Generic Segmentation Offload failed, errno=%d, disabling it", gso_err);
+			atomic_store(&gso_state, -1);
+			gso_err = 0;
+		}
+#endif
+		for (int i = 0; i < ret; ++i)
+			sent += counts[i];
+
+		if ((size_t)ret < msgs_count) {
+#if UDP_GSO
+			// sendmmsg() does not report the error of a message after the first one, try again to
+			// get it if the message was a GSO one
+			if (ret > 0 && counts[ret] > 1)
+				continue;
+#endif
+			break;
+		}
+	}
+	return sent > 0 ? (int)sent : -1; // count > 0
+}
+
+#else // !HAVE_SENDMMSG && !UDP_DS_CMSG
+
+// Neither sendmmsg() nor control messages are available, send datagrams one by one
+static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                          const addr_record_t *dst) {
+	for (size_t i = 0; i < count; ++i)
+		if (send_single(sock, datagrams + i, dst) < 0)
+			return i > 0 ? (int)i : -1;
+
+	return (int)count;
+}
+
+#endif
+
+#endif // POSIX
+
+int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *datagrams,
+                     size_t count, const addr_record_t *dst, int *sock_ds) {
+	if (count == 0)
+		return 0;
+
+	if (count > UDP_BATCH_MAX)
+		count = UDP_BATCH_MAX; // the remaining datagrams are left unsent
+
+	addr_record_t tmp;
+	dst = map_dst(sock, sock_family, dst, &tmp);
+
+#if UDP_DS_CMSG
+	(void)sock_ds;
+	return send_datagrams(sock, datagrams, count, dst);
+#else
+	// The Differentiated Services field is set on the socket, so send runs of datagrams sharing it
+	size_t sent = 0;
+	while (sent < count) {
+		size_t n = 1;
+		if (*sock_ds >= 0) {
+			int ds = datagrams[sent].ds;
+			while (sent + n < count && datagrams[sent + n].ds == ds)
+				++n;
+
+			if (ds != *sock_ds) {
+				JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
+				*sock_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1; // disable on failure
+			}
+		} else {
+			n = count - sent;
+		}
+
+		int ret = send_datagrams(sock, datagrams + sent, n, dst);
+		if (ret < 0)
+			return sent > 0 ? (int)sent : -1;
+
+		sent += (size_t)ret;
+		if ((size_t)ret < n) // stopped on error
+			break;
+	}
+	return (int)sent;
 #endif
 }
 
