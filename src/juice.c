@@ -93,10 +93,7 @@ JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, siz
 	if (!agent || (!data && size))
 		return JUICE_ERR_INVALID;
 
-	juice_datagram_t datagram;
-	datagram.data = data;
-	datagram.size = size;
-	datagram.ds = ds;
+	juice_datagram_t datagram = {data, size, ds};
 	int ret = juice_send_batch(agent, &datagram, 1);
 	return ret == 1 ? JUICE_ERR_SUCCESS : ret;
 }

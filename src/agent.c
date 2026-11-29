@@ -1842,16 +1842,16 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 		return -1;
 	}
 
+	juice_datagram_t datagram = {buffer, (size_t)size, 0};
+
 	if (entry->relay_entry) {
 		// The datagram must be sent through the relay
 		JLOG_DEBUG("Sending STUN message via relay");
 		int ret;
-		if (entry->pair && entry->pair->nominated) {
-			juice_datagram_t datagram = {buffer, (size_t)size, 0};
+		if (entry->pair && entry->pair->nominated)
 			ret = agent_channel_send(agent, entry->relay_entry, &entry->record, &datagram, 1);
-		} else {
+		else
 			ret = agent_relay_send(agent, entry->relay_entry, &entry->record, buffer, size, 0);
-		}
 
 		if (ret < 0) {
 			JLOG_WARN("STUN message send via relay failed");
@@ -1861,7 +1861,6 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 	}
 
 	// Direct send
-	juice_datagram_t datagram = {buffer, (size_t)size, 0};
 	int ret = agent_direct_send(agent, &entry->record, &datagram, 1);
 	if (ret < 0) {
 		if (ret == -SENETUNREACH)

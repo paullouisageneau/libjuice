@@ -249,6 +249,11 @@ int conn_send(juice_agent_t *agent, const addr_record_t *dst, const juice_datagr
 
 	conn_mode_entry_t *entry = get_agent_mode_entry(agent);
 
+	if (count == 1)
+		JLOG_VERBOSE("Sending datagram, size=%d", (int)datagrams[0].size);
+	else
+		JLOG_VERBOSE("Sending %d datagrams", (int)count);
+
 	// Send in chunks so the send lock is not held for too long when there are many datagrams
 	size_t sent = 0;
 	while (sent < count) {

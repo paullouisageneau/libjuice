@@ -250,11 +250,6 @@ int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst,
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	if (count == 1)
-		JLOG_VERBOSE("Sending datagram, size=%d", (int)datagrams[0].size);
-	else
-		JLOG_VERBOSE("Sending %d datagrams", (int)count);
-
 	int ret = udp_sendto_batch(conn_impl->sock, conn_impl->sock_family, datagrams, count, dst,
 	                           &conn_impl->send_ds);
 	if (ret < 0) {

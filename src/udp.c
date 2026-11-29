@@ -17,7 +17,6 @@
 #include "thread.h" // for mutexes
 
 #include <assert.h>
-#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -237,25 +236,24 @@ int udp_recvfrom(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 	}
 }
 
-int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t *dst) {
-	return udp_sendto_family(sock, AF_UNSPEC, data, size, dst);
-}
-
-int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
-                      const addr_record_t *dst) {
+// Return dst, or tmp set to dst mapped to IPv4-mapped IPv6 if the socket requires it
+static const addr_record_t *map_dst(socket_t sock, int sock_family, const addr_record_t *dst,
+                                    addr_record_t *tmp) {
 #ifndef __linux__
 	if (sock_family == AF_UNSPEC)
 		sock_family = udp_get_family(sock);
 
-	addr_record_t tmp = *dst;
-	if (sock_family == AF_INET6)
-		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
-
-	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+	if (sock_family == AF_INET6) {
+		*tmp = *dst;
+		addr_map_inet6_v4mapped(&tmp->addr, &tmp->len);
+		return tmp;
+	}
 #else
+	(void)sock;
 	(void)sock_family;
-	return sendto(sock, data, size, 0, (const struct sockaddr *)&dst->addr, dst->len);
+	(void)tmp;
 #endif
+	return dst;
 }
 
 // Send a single datagram with sendto(), dst must already be mapped for the socket
@@ -267,6 +265,17 @@ static int send_single(socket_t sock, const juice_datagram_t *datagram, const ad
 	return sendto(sock, datagram->data, datagram->size, 0, (const struct sockaddr *)&dst->addr,
 	              dst->len);
 #endif
+}
+
+int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t *dst) {
+	return udp_sendto_family(sock, AF_UNSPEC, data, size, dst);
+}
+
+int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
+                      const addr_record_t *dst) {
+	juice_datagram_t datagram = {data, size, 0};
+	addr_record_t tmp;
+	return send_single(sock, &datagram, map_dst(sock, sock_family, dst, &tmp));
 }
 
 #ifdef _WIN32
@@ -331,7 +340,7 @@ static int send_uso(socket_t sock, const juice_datagram_t *datagrams, size_t cou
 	return WSASendMsg(sock, &msg, 0, &sent, NULL, NULL) == 0 ? 0 : -1;
 }
 
-// dst must already be mapped for the socket
+// Send 1 to UDP_BATCH_MAX datagrams, dst must already be mapped for the socket
 static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
                           const addr_record_t *dst) {
 	size_t i = 0;
@@ -341,14 +350,14 @@ static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size
 		size_t j = i + 1;
 		if (segment_size > 0 && is_uso_available(sock)) {
 			size_t total = segment_size;
-			while (j < count && j - i < UDP_BATCH_MAX && datagrams[j].size == segment_size &&
+			while (j < count && datagrams[j].size == segment_size &&
 			       total + segment_size <= UDP_USO_MAX_SIZE) {
 				total += segment_size;
 				++j;
 			}
 			// The last datagram may be shorter
-			if (j < count && j - i < UDP_BATCH_MAX && datagrams[j].size > 0 &&
-			    datagrams[j].size < segment_size && total + datagrams[j].size <= UDP_USO_MAX_SIZE) {
+			if (j < count && datagrams[j].size > 0 && datagrams[j].size < segment_size &&
+			    total + datagrams[j].size <= UDP_USO_MAX_SIZE) {
 				total += datagrams[j].size;
 				++j;
 			}
@@ -356,7 +365,7 @@ static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size
 
 		if (j - i == 1) {
 			if (send_single(sock, datagrams + i, dst) < 0)
-				return i > 0 ? (int)i : -1;
+				break;
 
 			++i;
 			continue;
@@ -365,11 +374,11 @@ static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size
 		if (send_uso(sock, datagrams + i, j - i, (DWORD)segment_size, dst) < 0) {
 			int err = sockerrno;
 			if (err != WSAEINVAL && err != WSAEOPNOTSUPP && err != WSAENOPROTOOPT)
-				return i > 0 ? (int)i : -1;
+				break;
 
 			// The error might be caused by USO, check if a single datagram can be sent
 			if (send_single(sock, datagrams + i, dst) < 0)
-				return i > 0 ? (int)i : -1;
+				break;
 
 			JLOG_INFO("UDP Send Offload failed, errno=%d, disabling it", err);
 			atomic_store(&uso_state, -1);
@@ -379,7 +388,7 @@ static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size
 
 		i = j;
 	}
-	return (int)count;
+	return i > 0 ? (int)i : -1; // count > 0
 }
 
 #else // POSIX
@@ -414,21 +423,21 @@ static int send_messages(socket_t sock, udp_mmsghdr_t *msgs, size_t count) {
 	return (int)count;
 }
 
-#if UDP_DS_CMSG
+// Whether the Differentiated Services field of the datagram is set with a control message
 static bool has_ds_control(const juice_datagram_t *datagram) {
+#if UDP_DS_CMSG
 	return datagram->ds > 0 && datagram->ds <= 0xFF;
-}
+#else
+	(void)datagram;
+	return false;
 #endif
+}
 
-// dst must already be mapped for the socket
+// Send 1 to UDP_BATCH_MAX datagrams, dst must already be mapped for the socket
 static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
                           const addr_record_t *dst) {
 	// A single datagram which needs no control message is sent with sendto(), which is cheaper
-	bool control = false;
-#if UDP_DS_CMSG
-	control = has_ds_control(datagrams);
-#endif
-	if (count == 1 && !control)
+	if (count == 1 && !has_ds_control(datagrams))
 		return send_single(sock, datagrams, dst) < 0 ? -1 : 1;
 
 	udp_mmsghdr_t msgs[UDP_BATCH_MAX];
@@ -445,45 +454,34 @@ static int send_datagrams(socket_t sock, const juice_datagram_t *datagrams, size
 	             IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)&dst->addr)->sin6_addr));
 #endif
 
-	size_t sent = 0;
-	while (sent < count) {
-		size_t n = count - sent < UDP_BATCH_MAX ? count - sent : UDP_BATCH_MAX;
-		memset(msgs, 0, n * sizeof(*msgs));
-		for (size_t i = 0; i < n; ++i) {
-			const juice_datagram_t *datagram = datagrams + sent + i;
-			iovs[i].iov_base = (void *)datagram->data;
-			iovs[i].iov_len = datagram->size;
+	memset(msgs, 0, count * sizeof(*msgs));
+	for (size_t i = 0; i < count; ++i) {
+		const juice_datagram_t *datagram = datagrams + i;
+		iovs[i].iov_base = (void *)datagram->data;
+		iovs[i].iov_len = datagram->size;
 
-			struct msghdr *hdr = &msgs[i].msg_hdr;
-			hdr->msg_name = (void *)&dst->addr;
-			hdr->msg_namelen = dst->len;
-			hdr->msg_iov = iovs + i;
-			hdr->msg_iovlen = 1;
+		struct msghdr *hdr = &msgs[i].msg_hdr;
+		hdr->msg_name = (void *)&dst->addr;
+		hdr->msg_namelen = dst->len;
+		hdr->msg_iov = iovs + i;
+		hdr->msg_iovlen = 1;
 
 #if UDP_DS_CMSG
-			if (has_ds_control(datagram)) {
-				int ds = datagram->ds;
-				memset(controls + i, 0, sizeof(controls[i]));
-				hdr->msg_control = controls[i].buf;
-				hdr->msg_controllen = sizeof(controls[i].buf);
-				struct cmsghdr *cmsg = CMSG_FIRSTHDR(hdr);
-				cmsg->cmsg_level = ipv4 ? IPPROTO_IP : IPPROTO_IPV6;
-				cmsg->cmsg_type = ipv4 ? IP_TOS : IPV6_TCLASS;
-				cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-				memcpy(CMSG_DATA(cmsg), &ds, sizeof(int));
-			}
-#endif
+		if (has_ds_control(datagram)) {
+			int ds = datagram->ds;
+			memset(controls + i, 0, sizeof(controls[i]));
+			hdr->msg_control = controls[i].buf;
+			hdr->msg_controllen = sizeof(controls[i].buf);
+			struct cmsghdr *cmsg = CMSG_FIRSTHDR(hdr);
+			cmsg->cmsg_level = ipv4 ? IPPROTO_IP : IPPROTO_IPV6;
+			cmsg->cmsg_type = ipv4 ? IP_TOS : IPV6_TCLASS;
+			cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(cmsg), &ds, sizeof(int));
 		}
-
-		int ret = send_messages(sock, msgs, n);
-		if (ret < 0)
-			return sent > 0 ? (int)sent : -1;
-
-		sent += (size_t)ret;
-		if ((size_t)ret < n) // stopped on error
-			break;
+#endif
 	}
-	return (int)sent;
+
+	return send_messages(sock, msgs, count);
 }
 
 #else // !HAVE_SENDMMSG && !UDP_DS_CMSG
@@ -507,21 +505,11 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 	if (count == 0)
 		return 0;
 
-	if (count > INT_MAX)
-		count = INT_MAX;
+	if (count > UDP_BATCH_MAX)
+		count = UDP_BATCH_MAX; // the remaining datagrams are left unsent
 
-#ifndef __linux__
-	if (sock_family == AF_UNSPEC)
-		sock_family = udp_get_family(sock);
-
-	addr_record_t tmp = *dst;
-	if (sock_family == AF_INET6)
-		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
-
-	dst = &tmp;
-#else
-	(void)sock_family;
-#endif
+	addr_record_t tmp;
+	dst = map_dst(sock, sock_family, dst, &tmp);
 
 #if UDP_DS_CMSG
 	(void)sock_ds;

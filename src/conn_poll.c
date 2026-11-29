@@ -612,33 +612,31 @@ int conn_poll_interrupt(juice_agent_t *agent) {
 	return 0;
 }
 
+// Write a datagram with ICE-TCP framing, send_mutex must be locked
+static int tcp_send_datagram(conn_impl_t *conn_impl, const juice_datagram_t *datagram) {
+	tcp_ice_write_context_t *context = &conn_impl->tcp_ice_write_context;
+	if (context->pending)
+		return -SEAGAIN; // another datagram is buffered, drop
+
+	int ret = tcp_ice_write(conn_impl->tcp_sock, datagram->data, datagram->size, context);
+	if (context->pending && (ret == SEAGAIN || ret == SEWOULDBLOCK))
+		ret = (int)datagram->size; // datagram is buffered, consider it sent
+
+	return ret;
+}
+
 int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst,
                    const juice_datagram_t *datagrams, size_t count) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	if (count == 1)
-		JLOG_VERBOSE("Sending datagram, size=%d", (int)datagrams[0].size);
-	else
-		JLOG_VERBOSE("Sending %d datagrams", (int)count);
-
 	int ret;
 	if (dst->socktype == SOCK_STREAM) {
 		// ICE-TCP framing is not batched, write datagrams one by one
 		ret = 0;
 		for (size_t i = 0; i < count; ++i) {
-			const juice_datagram_t *datagram = datagrams + i;
-			tcp_ice_write_context_t *context = &conn_impl->tcp_ice_write_context;
-			int len;
-			if (!context->pending) {
-				len = tcp_ice_write(conn_impl->tcp_sock, datagram->data, datagram->size, context);
-				if (context->pending && (len == SEAGAIN || len == SEWOULDBLOCK))
-					len = (int)datagram->size; // datagram is buffered, consider it sent
-			} else {
-				// another datagram is buffered, drop
-				len = -SEAGAIN;
-			}
+			int len = tcp_send_datagram(conn_impl, datagrams + i);
 			if (len < 0) {
 				if (i == 0)
 					ret = len;
