@@ -1,6 +1,6 @@
 cmake_minimum_required (VERSION 3.10...4.4.4)
 project (libjuice
-	VERSION 1.7.5
+	VERSION 1.7.6
 	LANGUAGES C)
 set(PROJECT_DESCRIPTION "UDP Interactive Connectivity Establishment (ICE) library")
 
