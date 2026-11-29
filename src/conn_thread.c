@@ -244,23 +244,14 @@ int conn_thread_interrupt(juice_agent_t *agent) {
 	return 0;
 }
 
-int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-                     int ds) {
+int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst,
+                     const juice_datagram_t *datagrams, size_t count) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	if (conn_impl->send_ds >= 0 && conn_impl->send_ds != ds) {
-		JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-		if (udp_set_diffserv(conn_impl->sock, ds) == 0)
-			conn_impl->send_ds = ds;
-		else
-			conn_impl->send_ds = -1; // disable for next time
-	}
-
-	JLOG_VERBOSE("Sending datagram, size=%d", size);
-
-	int ret = udp_sendto_family(conn_impl->sock, conn_impl->sock_family, data, size, dst);
+	int ret = udp_sendto_batch(conn_impl->sock, conn_impl->sock_family, datagrams, count, dst,
+	                           &conn_impl->send_ds);
 	if (ret < 0) {
 		ret = -sockerrno;
 		if (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK)

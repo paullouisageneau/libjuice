@@ -90,6 +90,29 @@ typedef enum juice_concurrency_mode {
 	JUICE_CONCURRENCY_MODE_THREAD,   // Each connection runs in its own thread
 } juice_concurrency_mode_t;
 
+typedef struct juice_datagram {
+	const char *data;
+	size_t size;
+	int ds; // Differentiated Services field (DSCP << 2 | ECN), 0 for the default, see JUICE_DS()
+} juice_datagram_t;
+
+// Differentiated Services field from a DSCP value and ECN bits (RFC 2474, RFC 3168)
+#define JUICE_DS(dscp, ecn) ((((dscp) & 0x3F) << 2) | ((ecn) & 0x03))
+
+// Common DSCP values, as recommended for WebRTC by RFC 8837
+#define JUICE_DSCP_DF 0    // Default Forwarding
+#define JUICE_DSCP_LE 1    // Lower Effort (RFC 8622)
+#define JUICE_DSCP_AF11 10 // data, medium priority
+#define JUICE_DSCP_AF21 18 // data, high priority
+#define JUICE_DSCP_AF41 34 // interactive video, high priority
+#define JUICE_DSCP_AF42 36 // interactive video, medium priority
+#define JUICE_DSCP_EF 46   // audio, medium and high priority
+
+// ECN codepoints (RFC 3168)
+#define JUICE_ECN_NOT_ECT 0
+#define JUICE_ECN_ECT1 1
+#define JUICE_ECN_ECT0 2
+
 typedef enum juice_ice_tcp_mode {
 	JUICE_ICE_TCP_MODE_NONE = 0, // ICE-TCP is disabled
 	JUICE_ICE_TCP_MODE_ACTIVE,   // ICE-TCP will operate as a client
@@ -128,7 +151,15 @@ JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sd
 JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server);
 JUICE_EXPORT int juice_set_remote_gathering_done(juice_agent_t *agent);
 JUICE_EXPORT int juice_send(juice_agent_t *agent, const char *data, size_t size);
+// ds is the Differentiated Services field, see JUICE_DS()
 JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, size_t size, int ds);
+// Send count datagrams in order, using as few system calls as the platform allows.
+// Returns the number of datagrams sent, or a negative error code if none could be sent. If the
+// returned number is less than count, the datagram at that index could not be sent and the
+// following ones were not attempted; calling again with the remaining datagrams retries them or
+// returns the error.
+JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *datagrams,
+                                  size_t count);
 JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent);
 JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local, size_t local_size,
                                                char *remote, size_t remote_size);
