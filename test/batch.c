@@ -195,21 +195,18 @@ static bool send_single_and_check(size_t size) {
 static bool run_checks(size_t max_size) {
 	size_t sizes[MAX_RECORDS];
 
-	// Count 0
 	juice_datagram_t empty = {NULL, 0, 0};
 	if (juice_send_batch(agent1, NULL, 0) != 0 || juice_send_batch(agent1, &empty, 0) != 0) {
 		printf("Empty batch failed\n");
 		return false;
 	}
 
-	// Count 1
 	sizes[0] = 100;
 	if (!send_and_check(sizes, NULL, 1)) {
 		printf("Single datagram batch failed\n");
 		return false;
 	}
 
-	// Various sizes
 	for (size_t i = 0; i < 10; ++i)
 		sizes[i] = 1 + i * 133;
 	if (!send_and_check(sizes, NULL, 10)) {
@@ -217,7 +214,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Same size with a shorter last datagram, larger than the internal limit
 	for (size_t i = 0; i < 150; ++i)
 		sizes[i] = 1000;
 	sizes[150] = 500;
@@ -226,7 +222,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Runs of identical sizes interleaved with different sizes
 	for (size_t i = 0; i < 100; ++i)
 		sizes[i] = (i / 7) % 2 == 0 ? 1200 : 300 + (i % 3);
 	if (!send_and_check(sizes, NULL, 100)) {
@@ -234,7 +229,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Maximum size datagrams
 	for (size_t i = 0; i < 15; ++i)
 		sizes[i] = max_size;
 	if (!send_and_check(sizes, NULL, 15)) {
@@ -242,7 +236,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Differentiated Services, the same for all datagrams (Expedited Forwarding)
 	int dss[MAX_RECORDS];
 	for (size_t i = 0; i < 20; ++i) {
 		sizes[i] = 800;
@@ -253,7 +246,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Differentiated Services, different per datagram (EF, AF41, AF42, default)
 	const int ds_values[4] = {JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT),
 	                          JUICE_DS(JUICE_DSCP_AF41, JUICE_ECN_NOT_ECT),
 	                          JUICE_DS(JUICE_DSCP_AF42, JUICE_ECN_NOT_ECT), 0};
@@ -266,7 +258,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Interleaved with single sends
 	sizes[0] = 50;
 	sizes[1] = 60;
 	sizes[2] = 70;
@@ -276,7 +267,6 @@ static bool run_checks(size_t max_size) {
 		return false;
 	}
 
-	// Invalid arguments
 	juice_datagram_t invalid = {NULL, 10, 0};
 	if (juice_send_batch(NULL, &empty, 1) != JUICE_ERR_INVALID ||
 	    juice_send_batch(agent1, NULL, 1) != JUICE_ERR_INVALID ||
@@ -573,7 +563,6 @@ int test_batch(void) {
 	}
 
 	if (ret == 0) {
-		// Sending while not connected must fail
 		juice_config_t config;
 		memset(&config, 0, sizeof(config));
 		juice_agent_t *agent = juice_create(&config);
