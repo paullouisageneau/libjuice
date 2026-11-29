@@ -412,12 +412,184 @@ static int run_scenario(const batch_scenario_t *scenario) {
 }
 
 #ifdef __linux__
-// Check that the Differentiated Services field is set per datagram on the wire, from a dual-stack
-// socket to an IPv4 or IPv6 localhost receiver
-static int test_batch_diffserv_family(int family) {
-	int recv_sock = socket(family, SOCK_DGRAM, IPPROTO_UDP);
-	if (recv_sock < 0)
+#define WIRE_MAX_DATAGRAMS 160
+#define WIRE_MAX_DATAGRAM_SIZE 4000
+
+typedef struct wire_test {
+	int recv_sock;
+	socket_t sock;
+	addr_record_t dst;
+	size_t sizes[WIRE_MAX_DATAGRAMS];
+	int dss[WIRE_MAX_DATAGRAMS];
+	juice_datagram_t datagrams[WIRE_MAX_DATAGRAMS];
+	char data[WIRE_MAX_DATAGRAMS][WIRE_MAX_DATAGRAM_SIZE];
+	char buffer[WIRE_MAX_DATAGRAM_SIZE + 1];
+} wire_test_t;
+
+// Receive a datagram on the wire, returns its size and sets ds to its Differentiated Services field
+static int wire_recv(wire_test_t *test, int *ds) {
+	struct iovec iov = {test->buffer, sizeof(test->buffer)};
+	char control[64];
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof(control);
+	int len = (int)recvmsg(test->recv_sock, &msg, 0);
+	if (len < 0)
 		return -1;
+
+	*ds = -1;
+	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+		if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_TOS)
+			*ds = *(unsigned char *)CMSG_DATA(cmsg);
+		else if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_TCLASS)
+			memcpy(ds, CMSG_DATA(cmsg), sizeof(int));
+	}
+	return len;
+}
+
+// Send count datagrams with the sizes and Differentiated Services fields set in test, and check
+// that each one arrives as a separate datagram with the right size, content and field
+static bool wire_send_and_check(wire_test_t *test, size_t count) {
+	for (size_t i = 0; i < count; ++i) {
+		fill_datagram(test->data[i], test->sizes[i], i);
+		test->datagrams[i].data = test->data[i];
+		test->datagrams[i].size = test->sizes[i];
+		test->datagrams[i].ds = test->dss[i];
+	}
+
+	int sock_ds = 0;
+	size_t sent = 0;
+	size_t received = 0;
+	int retries = 0;
+	while (sent < count) {
+		// At most UDP_BATCH_MAX datagrams are sent per call
+		int ret = udp_sendto_batch(test->sock, udp_get_family(test->sock), test->datagrams + sent,
+		                           count - sent, &test->dst, &sock_ds);
+		if (ret < 0 && errno == EAGAIN && ++retries < 100) {
+			sleep_ms(10);
+			continue;
+		}
+		if (ret <= 0 || (size_t)ret > count - sent) {
+			printf("udp_sendto_batch failed, ret=%d, errno=%d\n", ret, errno);
+			return false;
+		}
+		sent += (size_t)ret;
+
+		// Receive the datagrams sent so far, so the receive buffer can not overflow
+		for (; received < sent; ++received) {
+			int ds;
+			int len = wire_recv(test, &ds);
+			if (len < 0) {
+				printf("recvmsg failed for datagram %d, errno=%d\n", (int)received, errno);
+				return false;
+			}
+			if ((size_t)len != test->sizes[received]) {
+				printf("Datagram %d has size %d, expected %d\n", (int)received, len,
+				       (int)test->sizes[received]);
+				return false;
+			}
+			if (memcmp(test->buffer, test->data[received], (size_t)len) != 0) {
+				printf("Datagram %d has unexpected content\n", (int)received);
+				return false;
+			}
+			if (ds != test->dss[received]) {
+				printf("Datagram %d has Differentiated Services field 0x%X, expected 0x%X\n",
+				       (int)received, ds, test->dss[received]);
+				return false;
+			}
+		}
+	}
+
+	char extra;
+	if (recv(test->recv_sock, &extra, 1, MSG_DONTWAIT) >= 0) {
+		printf("Unexpected extra datagram received\n");
+		return false;
+	}
+	return true;
+}
+
+static bool wire_check_same(wire_test_t *test, size_t count, size_t size, int ds) {
+	for (size_t i = 0; i < count; ++i) {
+		test->sizes[i] = size;
+		test->dss[i] = ds;
+	}
+	return wire_send_and_check(test, count);
+}
+
+static bool wire_run_checks(wire_test_t *test) {
+	const int ef = JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT);
+	const int af41 = JUICE_DS(JUICE_DSCP_AF41, JUICE_ECN_NOT_ECT);
+	const int af42 = JUICE_DS(JUICE_DSCP_AF42, JUICE_ECN_NOT_ECT);
+	const int af11_ect0 = JUICE_DS(JUICE_DSCP_AF11, JUICE_ECN_ECT0); // ECN bits must be kept
+
+	const int dss[8] = {ef, 0, af41, af41, af42, 0, ef, af11_ect0};
+	for (size_t i = 0; i < 8; ++i) {
+		test->sizes[i] = 8;
+		test->dss[i] = dss[i];
+	}
+	if (!wire_send_and_check(test, 8)) {
+		printf("Differentiated Services per datagram failed\n");
+		return false;
+	}
+
+	if (!wire_check_same(test, 20, 1000, ef)) {
+		printf("Run of same-size datagrams failed\n");
+		return false;
+	}
+
+	const struct {
+		size_t size;
+		int ds;
+	} runs[] = {{1200, 0},    {1200, 0},    {1200, 0},    {1200, 0},    {1200, 0},    {1200, 0},
+	            {1200, 0},    {300, 0},     {1200, af41}, {1200, af41}, {1200, af41}, {1200, af41},
+	            {1200, af42}, {1200, af42}, {1000, 0},    {1000, 0},    {500, 0},     {500, 0},
+	            {500, 0},     {0, 0},       {500, 0},     {600, 0},     {600, ef},    {600, ef},
+	            {1, 0},       {1, 0},       {1, 0},       {2, 0}};
+	const size_t runs_count = sizeof(runs) / sizeof(runs[0]);
+	for (size_t i = 0; i < runs_count; ++i) {
+		test->sizes[i] = runs[i].size;
+		test->dss[i] = runs[i].ds;
+	}
+	if (!wire_send_and_check(test, runs_count)) {
+		printf("Runs of datagrams failed\n");
+		return false;
+	}
+
+	if (!wire_check_same(test, 64, 100, 0) || !wire_check_same(test, 64, 1200, af41) ||
+	    !wire_check_same(test, 32, WIRE_MAX_DATAGRAM_SIZE, 0)) {
+		printf("Long runs of datagrams failed\n");
+		return false;
+	}
+
+	for (size_t i = 0; i < 150; ++i) {
+		test->sizes[i] = 1200;
+		test->dss[i] = ef;
+	}
+	test->sizes[150] = 700;
+	test->dss[150] = ef;
+	if (!wire_send_and_check(test, 151)) {
+		printf("Many datagrams failed\n");
+		return false;
+	}
+
+	return true;
+}
+
+// Check datagrams sent with udp_sendto_batch() on the wire, from a dual-stack socket to an IPv4,
+// IPv4-mapped or IPv6 localhost receiver
+static int test_batch_wire(int family, bool mapped) {
+	wire_test_t *test = calloc(1, sizeof(wire_test_t));
+	if (!test)
+		return -1;
+
+	test->recv_sock = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+	if (test->recv_sock < 0) {
+		free(test);
+		return -1;
+	}
 
 	const int enabled = 1;
 	struct sockaddr_storage addr;
@@ -428,89 +600,60 @@ static int test_batch_diffserv_family(int family) {
 		sin->sin_family = AF_INET;
 		sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		addrlen = sizeof(*sin);
-		setsockopt(recv_sock, IPPROTO_IP, IP_RECVTOS, &enabled, sizeof(enabled));
+		setsockopt(test->recv_sock, IPPROTO_IP, IP_RECVTOS, &enabled, sizeof(enabled));
 	} else {
 		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&addr;
 		sin6->sin6_family = AF_INET6;
 		sin6->sin6_addr = in6addr_loopback;
 		addrlen = sizeof(*sin6);
-		setsockopt(recv_sock, IPPROTO_IPV6, IPV6_RECVTCLASS, &enabled, sizeof(enabled));
+		setsockopt(test->recv_sock, IPPROTO_IPV6, IPV6_RECVTCLASS, &enabled, sizeof(enabled));
 	}
 
+	const int rcvbuf = 1024 * 1024;
+	setsockopt(test->recv_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 	struct timeval timeout = {1, 0};
-	setsockopt(recv_sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-
-	if (bind(recv_sock, (struct sockaddr *)&addr, addrlen) < 0 ||
-	    getsockname(recv_sock, (struct sockaddr *)&addr, &addrlen) < 0) {
-		close(recv_sock);
-		return -1;
-	}
+	setsockopt(test->recv_sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
 	udp_socket_config_t config;
 	memset(&config, 0, sizeof(config));
-	socket_t sock = udp_create_socket(&config);
-	if (sock == INVALID_SOCKET) {
-		close(recv_sock);
-		return -1;
+	test->sock = INVALID_SOCKET;
+	bool success = bind(test->recv_sock, (struct sockaddr *)&addr, addrlen) == 0 &&
+	               getsockname(test->recv_sock, (struct sockaddr *)&addr, &addrlen) == 0 &&
+	               (test->sock = udp_create_socket(&config)) != INVALID_SOCKET;
+
+	if (success) {
+		memcpy(&test->dst.addr, &addr, addrlen);
+		test->dst.len = addrlen;
+		test->dst.socktype = SOCK_DGRAM;
+		if (mapped)
+			addr_map_inet6_v4mapped(&test->dst.addr, &test->dst.len);
+
+		success = wire_run_checks(test);
 	}
 
-	addr_record_t dst;
-	memcpy(&dst.addr, &addr, addrlen);
-	dst.len = addrlen;
-	dst.socktype = SOCK_DGRAM;
-
-	const int ef = JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT);
-	const int af41 = JUICE_DS(JUICE_DSCP_AF41, JUICE_ECN_NOT_ECT);
-	const int af42 = JUICE_DS(JUICE_DSCP_AF42, JUICE_ECN_NOT_ECT);
-	const int af11_ect0 = JUICE_DS(JUICE_DSCP_AF11, JUICE_ECN_ECT0); // ECN bits must be kept
-	const int dss[8] = {ef, 0, af41, af41, af42, 0, ef, af11_ect0};
-	juice_datagram_t datagrams[8];
-	for (int i = 0; i < 8; ++i) {
-		datagrams[i].data = "diffserv";
-		datagrams[i].size = 8;
-		datagrams[i].ds = dss[i];
-	}
-
-	int success = 1;
-	int sock_ds = 0;
-	int ret = udp_sendto_batch(sock, udp_get_family(sock), datagrams, 8, &dst, &sock_ds);
-	if (ret != 8) {
-		printf("udp_sendto_batch failed, ret=%d, errno=%d\n", ret, errno);
-		success = 0;
-	}
-
-	for (int i = 0; success && i < 8; ++i) {
-		char buffer[64];
-		struct iovec iov = {buffer, sizeof(buffer)};
-		char control[64];
-		struct msghdr msg;
-		memset(&msg, 0, sizeof(msg));
-		msg.msg_iov = &iov;
-		msg.msg_iovlen = 1;
-		msg.msg_control = control;
-		msg.msg_controllen = sizeof(control);
-		if (recvmsg(recv_sock, &msg, 0) != 8) {
-			printf("recvmsg failed, errno=%d\n", errno);
-			success = 0;
-			break;
+	if (success && family == AF_INET6) {
+		const int mtu = 1280;
+		setsockopt(test->sock, IPPROTO_IPV6, IPV6_MTU, &mtu, sizeof(mtu));
+		for (size_t i = 0; i < 4; ++i) {
+			test->datagrams[i].data = test->data[i];
+			test->datagrams[i].size = 1400;
+			test->datagrams[i].ds = 0;
 		}
-
-		int ds = -1;
-		for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-			if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_TOS)
-				ds = *(unsigned char *)CMSG_DATA(cmsg);
-			else if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_TCLASS)
-				memcpy(&ds, CMSG_DATA(cmsg), sizeof(int));
-		}
-		if (ds != dss[i]) {
-			printf("Datagram %d has Differentiated Services field 0x%X, expected 0x%X\n", i, ds,
-			       dss[i]);
-			success = 0;
+		int sock_ds = 0;
+		int ret = udp_sendto_batch(test->sock, AF_INET6, test->datagrams, 4, &test->dst, &sock_ds);
+		if (ret >= 0 || errno != EMSGSIZE) {
+			printf("Sending datagrams larger than the MTU returned %d, errno=%d\n", ret, errno);
+			success = false;
+		} else if (!wire_check_same(test, 20, 1000, 0)) {
+			printf("Sending after datagrams larger than the MTU failed\n");
+			success = false;
 		}
 	}
 
-	closesocket(sock);
-	close(recv_sock);
+	if (test->sock != INVALID_SOCKET)
+		closesocket(test->sock);
+	close(test->recv_sock);
+	free(test);
 	return success ? 0 : -1;
 }
 #endif
@@ -519,13 +662,18 @@ int test_batch(void) {
 	juice_set_log_level(JUICE_LOG_LEVEL_WARN);
 
 #ifdef __linux__
-	printf("Batch Differentiated Services over IPv4\n");
-	if (test_batch_diffserv_family(AF_INET) < 0) {
+	printf("Batch on the wire over IPv4\n");
+	if (test_batch_wire(AF_INET, false) < 0) {
 		printf("Failure\n");
 		return -1;
 	}
-	printf("Batch Differentiated Services over IPv6\n");
-	if (test_batch_diffserv_family(AF_INET6) < 0) {
+	printf("Batch on the wire over IPv4-mapped IPv6\n");
+	if (test_batch_wire(AF_INET, true) < 0) {
+		printf("Failure\n");
+		return -1;
+	}
+	printf("Batch on the wire over IPv6\n");
+	if (test_batch_wire(AF_INET6, false) < 0) {
 		printf("Failure\n");
 		return -1;
 	}
