@@ -90,6 +90,12 @@ typedef enum juice_concurrency_mode {
 	JUICE_CONCURRENCY_MODE_THREAD,   // Each connection runs in its own thread
 } juice_concurrency_mode_t;
 
+typedef struct juice_datagram {
+	const char *data;
+	size_t size;
+	int ds; // Differentiated Services field (DSCP and ECN), 0 for the default
+} juice_datagram_t;
+
 typedef enum juice_ice_tcp_mode {
 	JUICE_ICE_TCP_MODE_NONE = 0, // ICE-TCP is disabled
 	JUICE_ICE_TCP_MODE_ACTIVE,   // ICE-TCP will operate as a client
