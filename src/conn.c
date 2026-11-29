@@ -242,12 +242,26 @@ int conn_interrupt(juice_agent_t *agent) {
 	return get_agent_mode_entry(agent)->interrupt_func(agent);
 }
 
-int conn_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-              int ds) {
+int conn_send(juice_agent_t *agent, const addr_record_t *dst, const juice_datagram_t *datagrams,
+              size_t count) {
 	if (!agent->conn_impl)
 		return -1;
 
-	return get_agent_mode_entry(agent)->send_func(agent, dst, data, size, ds);
+	conn_mode_entry_t *entry = get_agent_mode_entry(agent);
+
+	// Send in chunks so the send lock is not held for too long when there are many datagrams
+	size_t sent = 0;
+	while (sent < count) {
+		size_t n = count - sent < UDP_BATCH_MAX ? count - sent : UDP_BATCH_MAX;
+		int ret = entry->send_func(agent, dst, datagrams + sent, n);
+		if (ret < 0)
+			return sent > 0 ? (int)sent : ret;
+
+		sent += (size_t)ret;
+		if ((size_t)ret < n) // stopped on error
+			break;
+	}
+	return (int)sent;
 }
 
 void conn_tcp_connect(juice_agent_t *agent, const addr_record_t *dst) {
