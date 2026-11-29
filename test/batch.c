@@ -246,7 +246,7 @@ static bool run_checks(size_t max_size) {
 	int dss[MAX_RECORDS];
 	for (size_t i = 0; i < 20; ++i) {
 		sizes[i] = 800;
-		dss[i] = 0xB8;
+		dss[i] = JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT);
 	}
 	if (!send_and_check(sizes, dss, 20)) {
 		printf("Batch with Differentiated Services failed\n");
@@ -254,7 +254,9 @@ static bool run_checks(size_t max_size) {
 	}
 
 	// Differentiated Services, different per datagram (EF, AF41, AF42, default)
-	const int ds_values[4] = {0xB8, 0x88, 0x90, 0};
+	const int ds_values[4] = {JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT),
+	                          JUICE_DS(JUICE_DSCP_AF41, JUICE_ECN_NOT_ECT),
+	                          JUICE_DS(JUICE_DSCP_AF42, JUICE_ECN_NOT_ECT), 0};
 	for (size_t i = 0; i < 40; ++i) {
 		sizes[i] = 800;
 		dss[i] = ds_values[(i / 3) % 4];
@@ -467,7 +469,11 @@ static int test_batch_diffserv_family(int family) {
 	dst.len = addrlen;
 	dst.socktype = SOCK_DGRAM;
 
-	const int dss[8] = {0xB8, 0, 0x88, 0x88, 0x90, 0, 0xB8, 0x20};
+	const int ef = JUICE_DS(JUICE_DSCP_EF, JUICE_ECN_NOT_ECT);
+	const int af41 = JUICE_DS(JUICE_DSCP_AF41, JUICE_ECN_NOT_ECT);
+	const int af42 = JUICE_DS(JUICE_DSCP_AF42, JUICE_ECN_NOT_ECT);
+	const int af11_ect0 = JUICE_DS(JUICE_DSCP_AF11, JUICE_ECN_ECT0); // ECN bits must be kept
+	const int dss[8] = {ef, 0, af41, af41, af42, 0, ef, af11_ect0};
 	juice_datagram_t datagrams[8];
 	for (int i = 0; i < 8; ++i) {
 		datagrams[i].data = "diffserv";
