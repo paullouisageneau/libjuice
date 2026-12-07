@@ -16,6 +16,7 @@ option(CLANG_TIDY "Enable clang-tidy" OFF)
 option(DISABLE_CONSENT_FRESHNESS "Disable RFC 7675 Consent Freshness" OFF)
 option(ENABLE_LOCALHOST_ADDRESS "List localhost addresses in candidates" OFF)
 option(ENABLE_LOCAL_ADDRESS_TRANSLATION "Translate local addresses to localhost" OFF)
+option(DISABLE_UDP_SEND_OFFLOAD "Disable UDP Send Offload on Windows" OFF)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -80,6 +81,8 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/turn.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/thread.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/mux.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/batch.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/batch-diffserv.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/notrickle.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/server.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/conflict.c
@@ -125,6 +128,17 @@ if(WIN32)
 	target_link_libraries(juice-static PRIVATE
 		ws2_32 # winsock2
 		bcrypt)
+endif()
+
+if(NOT WIN32)
+	include(CheckSymbolExists)
+	include(CMakePushCheckState)
+	cmake_push_check_state()
+	set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+	check_symbol_exists(sendmmsg "sys/socket.h" HAVE_SENDMMSG)
+	cmake_pop_check_state()
+	target_compile_definitions(juice PRIVATE HAVE_SENDMMSG=$<BOOL:${HAVE_SENDMMSG}>)
+	target_compile_definitions(juice-static PRIVATE HAVE_SENDMMSG=$<BOOL:${HAVE_SENDMMSG}>)
 endif()
 
 if (USE_NETTLE)
@@ -229,6 +243,11 @@ endif()
 if(ENABLE_LOCAL_ADDRESS_TRANSLATION)
 	target_compile_definitions(juice PRIVATE JUICE_ENABLE_LOCAL_ADDRESS_TRANSLATION=1)
 	target_compile_definitions(juice-static PRIVATE JUICE_ENABLE_LOCAL_ADDRESS_TRANSLATION=1)
+endif()
+
+if(DISABLE_UDP_SEND_OFFLOAD)
+	target_compile_definitions(juice PRIVATE JUICE_DISABLE_UDP_SEND_OFFLOAD=1)
+	target_compile_definitions(juice-static PRIVATE JUICE_DISABLE_UDP_SEND_OFFLOAD=1)
 endif()
 
 # Tests
