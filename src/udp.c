@@ -24,65 +24,109 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef _WIN32
+#ifndef HAVE_SENDMMSG
+// Android libc provides sendmmsg() since API level 21, see
+// https://android.googlesource.com/platform/bionic/+/main/docs/status.md
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#define HAVE_SENDMMSG 1
+#else
+#define HAVE_SENDMMSG 0
+#endif
+#endif
 
+#if defined(_WIN32) || HAVE_SENDMMSG
+#define HAVE_BATCH_SEND 1
+#else
+#define HAVE_BATCH_SEND 0
+#endif
+
+#if HAVE_BATCH_SEND
+
+#ifdef _WIN32
 #include <mswsock.h>
 
 #ifndef UDP_SEND_MSG_SIZE
 #define UDP_SEND_MSG_SIZE 2
 #endif
 
-#define SEND_OFFLOAD_MAX_DATAGRAMS 64
 #define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
-
-enum { SEND_OFFLOAD_SUPPORT_UNKNOWN = 0, SEND_OFFLOAD_SUPPORTED, SEND_OFFLOAD_UNSUPPORTED };
-
-#if defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
-static atomic(int) send_offload_support = SEND_OFFLOAD_UNSUPPORTED;
-#else
-static atomic(int) send_offload_support = SEND_OFFLOAD_SUPPORT_UNKNOWN;
 #endif
 
-static void probe_send_offload_support_once(socket_t sock) {
-	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORT_UNKNOWN)
+#define BATCH_SEND_MAX_DATAGRAMS 64
+
+enum { BATCH_SEND_SUPPORT_UNKNOWN = 0, BATCH_SEND_SUPPORTED, BATCH_SEND_UNSUPPORTED };
+
+#if defined(_WIN32) && defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
+static atomic(int) batch_send_support = BATCH_SEND_UNSUPPORTED;
+#else
+static atomic(int) batch_send_support = BATCH_SEND_SUPPORT_UNKNOWN;
+#endif
+
+static void probe_batch_send_support_once(socket_t sock) {
+	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORT_UNKNOWN)
 		return;
 
+#ifdef _WIN32
 	DWORD max_message_size = 0;
 	int len = sizeof(max_message_size);
 	bool supported =
 	    getsockopt(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&max_message_size, &len) == 0;
-	JLOG_DEBUG("UDP Send Offload is %s", supported ? "supported" : "not supported");
-	atomic_store(&send_offload_support,
-	             supported ? SEND_OFFLOAD_SUPPORTED : SEND_OFFLOAD_UNSUPPORTED);
+#else
+	// Without messages, the kernel only checks the socket and returns 0, see __sys_sendmmsg() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c
+	bool supported = sendmmsg(sock, NULL, 0, 0) == 0;
+#endif
+	JLOG_DEBUG("Batch send is %s", supported ? "supported" : "not supported");
+	atomic_store(&batch_send_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
 }
 
-static size_t count_offloadable_datagrams(const juice_datagram_t *datagrams, size_t count) {
+static bool is_batch_send_unsupported_error(int error) {
+#ifdef _WIN32
+	return error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAENOPROTOOPT;
+#else
+	return error == ENOSYS;
+#endif
+}
+
+static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_t count) {
+	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORTED)
+		return 1;
+
+#ifdef _WIN32
 	size_t segment_size = datagrams[0].size;
-	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORTED || segment_size == 0 ||
-	    segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 		return 1;
 
 	// The stack splits the buffer every segment_size bytes, so every datagram of the run must have
 	// this size, except the last one which may be shorter. A larger datagram would be split in two.
 	size_t total_size = segment_size;
-	size_t offloadable = 1;
-	while (offloadable < count && offloadable < SEND_OFFLOAD_MAX_DATAGRAMS) {
-		const juice_datagram_t *next = datagrams + offloadable;
+	size_t batchable = 1;
+	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS) {
+		const juice_datagram_t *next = datagrams + batchable;
 		if (next->ds != datagrams[0].ds || next->size == 0 || next->size > segment_size ||
 		    total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 			break;
 
 		total_size += next->size;
-		++offloadable;
+		++batchable;
 		if (next->size < segment_size)
 			break;
 	}
-	return offloadable;
+	return batchable;
+#else
+	size_t batchable = 1;
+	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS &&
+	       datagrams[batchable].ds == datagrams[0].ds)
+		++batchable;
+
+	return batchable;
+#endif
 }
 
-static int send_with_offload(socket_t sock, const juice_datagram_t *datagrams, size_t count,
-                             const addr_record_t *dst) {
-	WSABUF buffers[SEND_OFFLOAD_MAX_DATAGRAMS];
+static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                                    const addr_record_t *dst) {
+#ifdef _WIN32
+	WSABUF buffers[BATCH_SEND_MAX_DATAGRAMS];
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].buf = (CHAR *)datagrams[i].data;
 		buffers[i].len = (ULONG)datagrams[i].size;
@@ -111,43 +155,10 @@ static int send_with_offload(socket_t sock, const juice_datagram_t *datagrams, s
 	memcpy(WSA_CMSG_DATA(segment_size_header), &segment_size, sizeof(segment_size));
 
 	DWORD sent_size = 0;
-	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL);
-}
-
-#endif
-
-#ifndef HAVE_SENDMMSG
-// Android libc provides sendmmsg() since API level 21, see
-// https://android.googlesource.com/platform/bionic/+/main/docs/status.md
-#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
-#define HAVE_SENDMMSG 1
+	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL) == 0 ? (int)count : -1;
 #else
-#define HAVE_SENDMMSG 0
-#endif
-#endif
-
-#if HAVE_SENDMMSG
-
-#define SENDMMSG_MAX_MESSAGES 64
-
-static atomic(bool) sendmmsg_unsupported = false;
-
-static size_t count_datagrams_with_same_ds(const juice_datagram_t *datagrams, size_t count) {
-	if (atomic_load(&sendmmsg_unsupported))
-		return 1;
-
-	size_t same_ds_count = 1;
-	while (same_ds_count < count && same_ds_count < SENDMMSG_MAX_MESSAGES &&
-	       datagrams[same_ds_count].ds == datagrams[0].ds)
-		++same_ds_count;
-
-	return same_ds_count;
-}
-
-static int send_with_sendmmsg(socket_t sock, const juice_datagram_t *datagrams, size_t count,
-                              const addr_record_t *dst) {
-	struct mmsghdr messages[SENDMMSG_MAX_MESSAGES];
-	struct iovec buffers[SENDMMSG_MAX_MESSAGES];
+	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
+	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
 	memset(messages, 0, count * sizeof(*messages));
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].iov_base = (void *)datagrams[i].data;
@@ -158,6 +169,7 @@ static int send_with_sendmmsg(socket_t sock, const juice_datagram_t *datagrams, 
 		messages[i].msg_hdr.msg_iovlen = 1;
 	}
 	return sendmmsg(sock, messages, (unsigned int)count, 0);
+#endif
 }
 
 #endif
@@ -228,8 +240,8 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
 	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
 
-#ifdef _WIN32
-	probe_send_offload_support_once(sock);
+#if HAVE_BATCH_SEND
+	probe_batch_send_support_once(sock);
 #endif
 
 	ctl_t nbio = 1;
@@ -388,41 +400,24 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 			*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
 		}
 
-#ifdef _WIN32
-		size_t offloadable = count_offloadable_datagrams(datagrams + sent, count - sent);
-		if (offloadable > 1) {
-			if (send_with_offload(sock, datagrams + sent, offloadable, dst) == 0) {
-				sent += offloadable;
-				continue;
-			}
-
-			int error = sockerrno;
-			if (error != WSAEINVAL && error != WSAEOPNOTSUPP && error != WSAENOPROTOOPT)
-				break;
-
-			JLOG_INFO("UDP Send Offload failed, errno=%d, disabling it", error);
-			atomic_store(&send_offload_support, SEND_OFFLOAD_UNSUPPORTED);
-			continue;
-		}
-#endif
-
-#if HAVE_SENDMMSG
-		size_t same_ds_count = count_datagrams_with_same_ds(datagrams + sent, count - sent);
-		if (same_ds_count > 1) {
-			int ret = send_with_sendmmsg(sock, datagrams + sent, same_ds_count, dst);
+#if HAVE_BATCH_SEND
+		size_t batchable = count_batchable_datagrams(datagrams + sent, count - sent);
+		if (batchable > 1) {
+			int ret = send_batchable_datagrams(sock, datagrams + sent, batchable, dst);
 			if (ret > 0) {
 				sent += (size_t)ret;
-				if ((size_t)ret < same_ds_count)
+				if ((size_t)ret < batchable)
 					break;
 
 				continue;
 			}
 
-			if (sockerrno != ENOSYS)
+			int error = sockerrno;
+			if (!is_batch_send_unsupported_error(error))
 				break;
 
-			JLOG_INFO("sendmmsg is not supported, falling back to sendto");
-			atomic_store(&sendmmsg_unsupported, true);
+			JLOG_INFO("Batch send failed, errno=%d, disabling it", error);
+			atomic_store(&batch_send_support, BATCH_SEND_UNSUPPORTED);
 			continue;
 		}
 #endif
