@@ -618,7 +618,9 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 		return 0;
 
 	size_t sent = 0;
+#if HAVE_BATCH_SEND
 	bool segmentation_allowed = true;
+#endif
 	while (sent < count) {
 #if HAVE_BATCH_SEND
 		bool ds_per_datagram = *current_socket_ds >= 0 && is_ds_control_message_supported();
