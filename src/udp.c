@@ -42,8 +42,10 @@
 
 #if HAVE_SENDMMSG && defined(__linux__)
 #define HAVE_DS_CONTROL_MESSAGE 1
+#define HAVE_UDP_SEGMENT 1
 #else
 #define HAVE_DS_CONTROL_MESSAGE 0
+#define HAVE_UDP_SEGMENT 0
 #endif
 
 #if HAVE_BATCH_SEND
@@ -59,6 +61,16 @@
 // UDP_SEND_MSG_SIZE, and MsQuic sends up to CXPLAT_LARGE_SEND_BUFFER_SIZE (0xFFFF) bytes, see
 // https://github.com/microsoft/msquic/blob/819b362c961b9090d080ff18fffa6df205702f0f/src/platform/datapath_winuser.c#L57-L59
 #define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
+#endif
+
+#if HAVE_UDP_SEGMENT
+#include <netinet/udp.h>
+
+// From the Linux user API, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/udp.h
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 #endif
 
 #define BATCH_SEND_MAX_DATAGRAMS 64
@@ -88,6 +100,24 @@ static void probe_batch_send_support_once(socket_t sock) {
 	JLOG_DEBUG("Batch send is %s", supported ? "supported" : "not supported");
 	atomic_store(&batch_send_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
 }
+
+#if HAVE_UDP_SEGMENT
+static atomic(int) udp_segment_support = BATCH_SEND_SUPPORT_UNKNOWN;
+
+static void probe_udp_segment_support_once(socket_t sock) {
+	if (atomic_load(&udp_segment_support) != BATCH_SEND_SUPPORT_UNKNOWN)
+		return;
+
+	// Before Linux 4.18, which added udp_cmsg_send(), the UDP_SEGMENT control message is ignored
+	// and a run would be sent as a single datagram, so the socket option is checked instead, see
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/udp.c?h=v4.18
+	int segment_size = 0;
+	socklen_t len = sizeof(segment_size);
+	bool supported = getsockopt(sock, IPPROTO_UDP, UDP_SEGMENT, &segment_size, &len) == 0;
+	JLOG_DEBUG("UDP Generic Segmentation Offload is %s", supported ? "supported" : "not supported");
+	atomic_store(&udp_segment_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
+}
+#endif
 
 static bool is_batch_send_unsupported_error(int error) {
 #ifdef _WIN32
@@ -306,6 +336,9 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 
 #if HAVE_BATCH_SEND
 	probe_batch_send_support_once(sock);
+#endif
+#if HAVE_UDP_SEGMENT
+	probe_udp_segment_support_once(sock);
 #endif
 
 	ctl_t nbio = 1;
