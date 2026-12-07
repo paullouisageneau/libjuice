@@ -83,6 +83,7 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/mux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/batch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/batch-diffserv.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/batch-segmentation.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/notrickle.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/server.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/conflict.c
