@@ -90,6 +90,12 @@ typedef enum juice_concurrency_mode {
 	JUICE_CONCURRENCY_MODE_THREAD,   // Each connection runs in its own thread
 } juice_concurrency_mode_t;
 
+typedef struct juice_datagram {
+	const char *data;
+	size_t size;
+	int ds;
+} juice_datagram_t;
+
 typedef enum juice_ice_tcp_mode {
 	JUICE_ICE_TCP_MODE_NONE = 0, // ICE-TCP is disabled
 	JUICE_ICE_TCP_MODE_ACTIVE,   // ICE-TCP will operate as a client
@@ -129,6 +135,7 @@ JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent, const juice_turn_se
 JUICE_EXPORT int juice_set_remote_gathering_done(juice_agent_t *agent);
 JUICE_EXPORT int juice_send(juice_agent_t *agent, const char *data, size_t size);
 JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, size_t size, int ds);
+JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *datagrams, size_t count);
 JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent);
 JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local, size_t local_size,
                                                char *remote, size_t remote_size);
