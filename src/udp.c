@@ -51,7 +51,8 @@ static void probe_send_offload_support_once(socket_t sock) {
 
 static size_t count_offloadable_datagrams(const juice_datagram_t *datagrams, size_t count) {
 	size_t segment_size = datagrams[0].size;
-	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORTED || segment_size == 0)
+	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORTED || segment_size == 0 ||
+	    segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 		return 1;
 
 	// The stack splits the buffer every segment_size bytes, so every datagram of the run must have
