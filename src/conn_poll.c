@@ -572,6 +572,29 @@ void conn_poll_cleanup(juice_agent_t *agent) {
 	agent->conn_impl = NULL;
 }
 
+int conn_poll_release_socket(juice_agent_t *agent, socket_t *sock) {
+	conn_impl_t *conn_impl = agent->conn_impl;
+	conn_registry_t *registry = conn_impl->registry;
+
+	// The registry thread reads this socket with the registry locked, and a send uses it with
+	// the send mutex locked, so with both held nothing is using it. The connection is marked
+	// finished, so it is not polled again, and cleanup then closes nothing.
+	mutex_lock(&registry->mutex);
+	mutex_lock(&conn_impl->send_mutex);
+	if (conn_impl->udp_sock == INVALID_SOCKET) {
+		mutex_unlock(&conn_impl->send_mutex);
+		mutex_unlock(&registry->mutex);
+		return -1;
+	}
+
+	*sock = conn_impl->udp_sock;
+	conn_impl->udp_sock = INVALID_SOCKET;
+	conn_impl->state = CONN_STATE_FINISHED;
+	mutex_unlock(&conn_impl->send_mutex);
+	mutex_unlock(&registry->mutex);
+	return 0;
+}
+
 void conn_poll_lock(juice_agent_t *agent) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 	conn_registry_t *registry = conn_impl->registry;

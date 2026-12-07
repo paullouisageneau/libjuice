@@ -29,5 +29,6 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
                         int ds);
 void conn_poll_tcp_connect(juice_agent_t *agent, const addr_record_t *dst);
 int conn_poll_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
+int conn_poll_release_socket(juice_agent_t *agent, socket_t *sock);
 
 #endif

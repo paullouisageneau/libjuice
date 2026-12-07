@@ -85,6 +85,7 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/conflict.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/nomination.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/bind.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/release-socket.c
 	${CMAKE_CURRENT_SOURCE_DIR}/test/ufrag.c
 	${CMAKE_CURRENT_SOURCE_DIR}/test/tcp.c
 )
