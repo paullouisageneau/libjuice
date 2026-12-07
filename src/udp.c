@@ -55,6 +55,9 @@
 #define UDP_SEND_MSG_SIZE 2
 #endif
 
+// Conservative limit: Microsoft documents no limit on the total size of a send with
+// UDP_SEND_MSG_SIZE, and MsQuic sends up to CXPLAT_LARGE_SEND_BUFFER_SIZE (0xFFFF) bytes, see
+// https://github.com/microsoft/msquic/blob/819b362c961b9090d080ff18fffa6df205702f0f/src/platform/datapath_winuser.c#L57-L59
 #define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
 #endif
 
