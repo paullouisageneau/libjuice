@@ -244,16 +244,15 @@ int conn_thread_interrupt(juice_agent_t *agent) {
 	return 0;
 }
 
-int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-                     int ds) {
+int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst,
+                     const juice_datagram_t *datagrams, size_t count) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	JLOG_VERBOSE("Sending datagram, size=%d", size);
+	JLOG_VERBOSE("Sending %d datagrams", (int)count);
 
-	juice_datagram_t datagram = {data, size, ds};
-	int ret = udp_sendto_batch(conn_impl->sock, conn_impl->sock_family, &datagram, 1, dst,
+	int ret = udp_sendto_batch(conn_impl->sock, conn_impl->sock_family, datagrams, count, dst,
 	                           &conn_impl->send_ds);
 	if (ret < 0) {
 		ret = -sockerrno;

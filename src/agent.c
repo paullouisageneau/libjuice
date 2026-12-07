@@ -694,7 +694,8 @@ int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
 
 int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
                       int ds) {
-	return conn_send(agent, dst, data, size, ds);
+	juice_datagram_t datagram = {data, size, ds};
+	return conn_send(agent, dst, &datagram, 1);
 }
 
 int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *dst,

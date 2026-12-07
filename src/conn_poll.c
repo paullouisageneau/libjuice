@@ -612,28 +612,36 @@ int conn_poll_interrupt(juice_agent_t *agent) {
 	return 0;
 }
 
-int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-                   int ds) {
+int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst,
+                   const juice_datagram_t *datagrams, size_t count) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	JLOG_VERBOSE("Sending datagram, size=%d", size);
+	JLOG_VERBOSE("Sending %d datagrams", (int)count);
 
 	int ret;
 	if (dst->socktype == SOCK_STREAM) {
 		tcp_ice_write_context_t *context = &conn_impl->tcp_ice_write_context;
-		if (!context->pending) {
-			ret = tcp_ice_write(conn_impl->tcp_sock, data, size, context);
-			if (context->pending && (ret == SEAGAIN || ret == SEWOULDBLOCK))
-				ret = (int)size; // datagram is buffered, consider it sent
-		} else {
-			// another datagram is buffered, drop
-			ret = -SEAGAIN;
+		ret = (int)count;
+		for (size_t i = 0; i < count; ++i) {
+			int len;
+			if (!context->pending) {
+				len = tcp_ice_write(conn_impl->tcp_sock, datagrams[i].data, datagrams[i].size,
+				                    context);
+				if (context->pending && (len == SEAGAIN || len == SEWOULDBLOCK))
+					len = (int)datagrams[i].size; // datagram is buffered, consider it sent
+			} else {
+				// another datagram is buffered, drop
+				len = -SEAGAIN;
+			}
+			if (len < 0) {
+				ret = i > 0 ? (int)i : len;
+				break;
+			}
 		}
 	} else {
-		juice_datagram_t datagram = {data, size, ds};
-		ret = udp_sendto_batch(conn_impl->udp_sock, conn_impl->udp_family, &datagram, 1, dst,
+		ret = udp_sendto_batch(conn_impl->udp_sock, conn_impl->udp_family, datagrams, count, dst,
 		                       &conn_impl->send_ds);
 		if (ret < 0)
 			ret = -sockerrno;

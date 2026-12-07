@@ -240,14 +240,9 @@ int udp_recvfrom(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 }
 
 int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t *dst) {
-	return udp_sendto_family(sock, AF_UNSPEC, data, size, dst);
-}
-
-int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
-                      const addr_record_t *dst) {
 	juice_datagram_t datagram = {data, size, 0};
 	int unmanaged_ds = -1;
-	int sent = udp_sendto_batch(sock, sock_family, &datagram, 1, dst, &unmanaged_ds);
+	int sent = udp_sendto_batch(sock, AF_UNSPEC, &datagram, 1, dst, &unmanaged_ds);
 	return sent == 1 ? (int)size : -1;
 }
 
