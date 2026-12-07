@@ -246,11 +246,13 @@ int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t
 int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
                       const addr_record_t *dst) {
 	juice_datagram_t datagram = {data, size, 0};
-	return udp_sendto_batch(sock, sock_family, &datagram, 1, dst) == 1 ? (int)size : -1;
+	int unmanaged_ds = -1;
+	int sent = udp_sendto_batch(sock, sock_family, &datagram, 1, dst, &unmanaged_ds);
+	return sent == 1 ? (int)size : -1;
 }
 
 int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *datagrams,
-                     size_t count, const addr_record_t *dst) {
+                     size_t count, const addr_record_t *dst, int *current_socket_ds) {
 #ifndef __linux__
 	if (sock_family == AF_UNSPEC)
 		sock_family = udp_get_family(sock);
@@ -264,11 +266,17 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 	(void)sock_family;
 #endif
 
-	for (size_t i = 0; i < count; ++i)
+	for (size_t i = 0; i < count; ++i) {
+		int ds = datagrams[i].ds;
+		if (*current_socket_ds >= 0 && *current_socket_ds != ds) {
+			JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
+			*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
+		}
+
 		if (sendto(sock, datagrams[i].data, (socklen_t)datagrams[i].size, 0,
 		           (const struct sockaddr *)&dst->addr, dst->len) < 0)
 			return i > 0 ? (int)i : -1;
-
+	}
 	return (int)count;
 }
 
