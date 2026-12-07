@@ -17,6 +17,35 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
+
+enum { SEND_OFFLOAD_SUPPORT_UNKNOWN = 0, SEND_OFFLOAD_SUPPORTED, SEND_OFFLOAD_UNSUPPORTED };
+
+#if defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
+static atomic(int) send_offload_support = SEND_OFFLOAD_UNSUPPORTED;
+#else
+static atomic(int) send_offload_support = SEND_OFFLOAD_SUPPORT_UNKNOWN;
+#endif
+
+static void probe_send_offload_support_once(socket_t sock) {
+	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORT_UNKNOWN)
+		return;
+
+	DWORD max_message_size = 0;
+	int len = sizeof(max_message_size);
+	bool supported =
+	    getsockopt(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&max_message_size, &len) == 0;
+	JLOG_DEBUG("UDP Send Offload is %s", supported ? "supported" : "not supported");
+	atomic_store(&send_offload_support,
+	             supported ? SEND_OFFLOAD_SUPPORTED : SEND_OFFLOAD_UNSUPPORTED);
+}
+
+#endif
+
 static struct addrinfo *find_family(struct addrinfo *ai_list, int family) {
 	struct addrinfo *ai = ai_list;
 	while (ai && ai->ai_family != family)
@@ -82,6 +111,10 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 	const sockopt_t buffer_size = 1 * 1024 * 1024;
 	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
 	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
+
+#ifdef _WIN32
+	probe_send_offload_support_once(sock);
+#endif
 
 	ctl_t nbio = 1;
 	if (ioctlsocket(sock, FIONBIO, &nbio)) {

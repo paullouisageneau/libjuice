@@ -16,6 +16,7 @@ option(CLANG_TIDY "Enable clang-tidy" OFF)
 option(DISABLE_CONSENT_FRESHNESS "Disable RFC 7675 Consent Freshness" OFF)
 option(ENABLE_LOCALHOST_ADDRESS "List localhost addresses in candidates" OFF)
 option(ENABLE_LOCAL_ADDRESS_TRANSLATION "Translate local addresses to localhost" OFF)
+option(DISABLE_UDP_SEND_OFFLOAD "Disable UDP Send Offload on Windows" OFF)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -229,6 +230,11 @@ endif()
 if(ENABLE_LOCAL_ADDRESS_TRANSLATION)
 	target_compile_definitions(juice PRIVATE JUICE_ENABLE_LOCAL_ADDRESS_TRANSLATION=1)
 	target_compile_definitions(juice-static PRIVATE JUICE_ENABLE_LOCAL_ADDRESS_TRANSLATION=1)
+endif()
+
+if(DISABLE_UDP_SEND_OFFLOAD)
+	target_compile_definitions(juice PRIVATE JUICE_DISABLE_UDP_SEND_OFFLOAD=1)
+	target_compile_definitions(juice-static PRIVATE JUICE_DISABLE_UDP_SEND_OFFLOAD=1)
 endif()
 
 # Tests
