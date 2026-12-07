@@ -40,7 +40,7 @@
 #define HAVE_BATCH_SEND 0
 #endif
 
-#if HAVE_SENDMMSG && defined(IP_TOS) && defined(IPV6_TCLASS)
+#if HAVE_SENDMMSG && defined(__linux__)
 #define HAVE_DS_CONTROL_MESSAGE 1
 #else
 #define HAVE_DS_CONTROL_MESSAGE 0
