@@ -255,12 +255,9 @@ static void append_ds_control_messages(struct msghdr *message, int ds) {
 }
 #endif
 
-static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
-                                    const addr_record_t *dst, bool ds_per_datagram,
-                                    bool segmentation_allowed) {
 #ifdef _WIN32
-	(void)ds_per_datagram;
-	(void)segmentation_allowed;
+static int send_with_send_offload(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                                  const addr_record_t *dst) {
 	WSABUF buffers[BATCH_SEND_MAX_DATAGRAMS];
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].buf = (CHAR *)datagrams[i].data;
@@ -291,18 +288,44 @@ static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datag
 
 	DWORD sent_size = 0;
 	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL) == 0 ? (int)count : -1;
-#else // _WIN32
+}
+#else
+static int send_with_sendmmsg(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                              const addr_record_t *dst, bool ds_per_datagram) {
 	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
-	size_t message_datagram_counts[BATCH_SEND_MAX_DATAGRAMS];
 	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
-#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
+#if HAVE_DS_CONTROL_MESSAGE
 	control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
 #else
 	(void)ds_per_datagram;
 #endif
-#if !HAVE_UDP_SEGMENT
-	(void)segmentation_allowed;
+	memset(messages, 0, count * sizeof(*messages));
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].iov_base = (void *)datagrams[i].data;
+		buffers[i].iov_len = datagrams[i].size;
+
+		struct msghdr *message = &messages[i].msg_hdr;
+		message->msg_name = (void *)&dst->addr;
+		message->msg_namelen = dst->len;
+		message->msg_iov = buffers + i;
+		message->msg_iovlen = 1;
+#if HAVE_DS_CONTROL_MESSAGE
+		message->msg_control = controls[i].buffer;
+		if (ds_per_datagram)
+			append_ds_control_messages(message, datagrams[i].ds);
 #endif
+	}
+	return sendmmsg(sock, messages, (unsigned int)count, 0);
+}
+
+#if HAVE_UDP_SEGMENT
+static int send_with_segmentation_offload(socket_t sock, const juice_datagram_t *datagrams,
+                                          size_t count, const addr_record_t *dst,
+                                          bool ds_per_datagram) {
+	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
+	size_t message_datagram_counts[BATCH_SEND_MAX_DATAGRAMS];
+	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
+	control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].iov_base = (void *)datagrams[i].data;
 		buffers[i].iov_len = datagrams[i].size;
@@ -312,33 +335,23 @@ static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datag
 	size_t message_count = 0;
 	size_t first = 0;
 	while (first < count) {
-#if HAVE_UDP_SEGMENT
 		size_t segmentable =
-		    segmentation_allowed
-		        ? count_segmentable_datagrams(datagrams + first, count - first, ds_per_datagram)
-		        : 1;
-#else
-		size_t segmentable = 1;
-#endif
+		    count_segmentable_datagrams(datagrams + first, count - first, ds_per_datagram);
 		struct msghdr *message = &messages[message_count].msg_hdr;
 		message->msg_name = (void *)&dst->addr;
 		message->msg_namelen = dst->len;
 		message->msg_iov = buffers + first;
 		message->msg_iovlen = segmentable;
-#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
 		message->msg_control = controls[message_count].buffer;
-#endif
 #if HAVE_DS_CONTROL_MESSAGE
 		if (ds_per_datagram)
 			append_ds_control_messages(message, datagrams[first].ds);
 #endif
-#if HAVE_UDP_SEGMENT
 		if (segmentable > 1) {
 			uint16_t segment_size = (uint16_t)datagrams[first].size;
 			append_control_message(message, IPPROTO_UDP, UDP_SEGMENT, &segment_size,
 			                       sizeof(segment_size));
 		}
-#endif
 		message_datagram_counts[message_count++] = segmentable;
 		first += segmentable;
 	}
@@ -352,6 +365,25 @@ static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datag
 		sent += message_datagram_counts[i];
 
 	return (int)sent;
+}
+#endif
+#endif
+
+static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                                    const addr_record_t *dst, bool ds_per_datagram,
+                                    bool segmentation_allowed) {
+#ifdef _WIN32
+	(void)ds_per_datagram;
+	(void)segmentation_allowed;
+	return send_with_send_offload(sock, datagrams, count, dst);
+#else
+#if HAVE_UDP_SEGMENT
+	if (segmentation_allowed && atomic_load(&udp_segment_support) == BATCH_SEND_SUPPORTED)
+		return send_with_segmentation_offload(sock, datagrams, count, dst, ds_per_datagram);
+#else
+	(void)segmentation_allowed;
+#endif
+	return send_with_sendmmsg(sock, datagrams, count, dst, ds_per_datagram);
 #endif
 }
 
