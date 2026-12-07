@@ -110,13 +110,11 @@ static bool is_ds_control_message_supported(void) {
 }
 
 static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_t count,
-                                        bool ds_per_datagram) {
+                                        bool mixed_ds_allowed) {
 	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORTED)
 		return 1;
 
 #ifdef _WIN32
-	(void)ds_per_datagram;
-
 	size_t segment_size = datagrams[0].size;
 	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 		return 1;
@@ -127,8 +125,8 @@ static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_
 	size_t batchable = 1;
 	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS) {
 		const juice_datagram_t *next = datagrams + batchable;
-		if (next->ds != datagrams[0].ds || next->size == 0 || next->size > segment_size ||
-		    total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+		if ((!mixed_ds_allowed && next->ds != datagrams[0].ds) || next->size == 0 ||
+		    next->size > segment_size || total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 			break;
 
 		total_size += next->size;
@@ -140,7 +138,7 @@ static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_
 #else
 	size_t batchable = 1;
 	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS &&
-	       (ds_per_datagram || datagrams[batchable].ds == datagrams[0].ds))
+	       (mixed_ds_allowed || datagrams[batchable].ds == datagrams[0].ds))
 		++batchable;
 
 	return batchable;
@@ -469,8 +467,9 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 	while (sent < count) {
 #if HAVE_BATCH_SEND
 		bool ds_per_datagram = *current_socket_ds >= 0 && is_ds_control_message_supported();
+		bool mixed_ds_allowed = ds_per_datagram || *current_socket_ds < 0;
 		size_t batchable =
-		    count_batchable_datagrams(datagrams + sent, count - sent, ds_per_datagram);
+		    count_batchable_datagrams(datagrams + sent, count - sent, mixed_ds_allowed);
 		if (batchable > 1) {
 			if (!ds_per_datagram)
 				update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
