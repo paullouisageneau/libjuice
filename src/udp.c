@@ -6,6 +6,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// Feature test macro required to declare sendmmsg(), to be defined before any system header, see
+// https://man7.org/linux/man-pages/man2/sendmmsg.2.html
+// https://sourceware.org/glibc/manual/latest/html_node/Feature-Test-Macros.html
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "udp.h"
 #include "addr.h"
 #include "log.h"
@@ -105,6 +112,52 @@ static int send_with_offload(socket_t sock, const juice_datagram_t *datagrams, s
 
 	DWORD sent_size = 0;
 	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL);
+}
+
+#endif
+
+#ifndef HAVE_SENDMMSG
+// Android libc provides sendmmsg() since API level 21, see
+// https://android.googlesource.com/platform/bionic/+/main/docs/status.md
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#define HAVE_SENDMMSG 1
+#else
+#define HAVE_SENDMMSG 0
+#endif
+#endif
+
+#if HAVE_SENDMMSG
+
+#define SENDMMSG_MAX_MESSAGES 64
+
+static atomic(bool) sendmmsg_unsupported = false;
+
+static size_t count_datagrams_with_same_ds(const juice_datagram_t *datagrams, size_t count) {
+	if (atomic_load(&sendmmsg_unsupported))
+		return 1;
+
+	size_t same_ds_count = 1;
+	while (same_ds_count < count && same_ds_count < SENDMMSG_MAX_MESSAGES &&
+	       datagrams[same_ds_count].ds == datagrams[0].ds)
+		++same_ds_count;
+
+	return same_ds_count;
+}
+
+static int send_with_sendmmsg(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                              const addr_record_t *dst) {
+	struct mmsghdr messages[SENDMMSG_MAX_MESSAGES];
+	struct iovec buffers[SENDMMSG_MAX_MESSAGES];
+	memset(messages, 0, count * sizeof(*messages));
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].iov_base = (void *)datagrams[i].data;
+		buffers[i].iov_len = datagrams[i].size;
+		messages[i].msg_hdr.msg_name = (void *)&dst->addr;
+		messages[i].msg_hdr.msg_namelen = dst->len;
+		messages[i].msg_hdr.msg_iov = buffers + i;
+		messages[i].msg_hdr.msg_iovlen = 1;
+	}
+	return sendmmsg(sock, messages, (unsigned int)count, 0);
 }
 
 #endif
@@ -349,6 +402,27 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 
 			JLOG_INFO("UDP Send Offload failed, errno=%d, disabling it", error);
 			atomic_store(&send_offload_support, SEND_OFFLOAD_UNSUPPORTED);
+			continue;
+		}
+#endif
+
+#if HAVE_SENDMMSG
+		size_t same_ds_count = count_datagrams_with_same_ds(datagrams + sent, count - sent);
+		if (same_ds_count > 1) {
+			int ret = send_with_sendmmsg(sock, datagrams + sent, same_ds_count, dst);
+			if (ret > 0) {
+				sent += (size_t)ret;
+				if ((size_t)ret < same_ds_count)
+					break;
+
+				continue;
+			}
+
+			if (sockerrno != ENOSYS)
+				break;
+
+			JLOG_INFO("sendmmsg is not supported, falling back to sendto");
+			atomic_store(&sendmmsg_unsupported, true);
 			continue;
 		}
 #endif
