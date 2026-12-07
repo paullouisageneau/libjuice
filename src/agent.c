@@ -752,11 +752,12 @@ int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const ad
 		    0)
 			return -1;
 
-	JLOG_VERBOSE("Sending %d datagrams via TURN ChannelData, channel=0x%hX", (int)count, channel);
-
 	size_t buffer_size = 0;
 	for (size_t i = 0; i < count; ++i)
 		buffer_size += sizeof(struct channel_data_header) + datagrams[i].size;
+
+	JLOG_VERBOSE("Sending %d datagrams via TURN ChannelData, channel=0x%hX, size=%zu", (int)count,
+	             channel, buffer_size);
 
 	char stack_buffer[BUFFER_SIZE];
 	juice_datagram_t stack_wrapped_datagrams[STACK_WRAPPED_DATAGRAMS_COUNT];
