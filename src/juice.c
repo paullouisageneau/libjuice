@@ -15,6 +15,7 @@
 #include "server.h"
 #endif
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -64,7 +65,8 @@ JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sd
 	return agent_add_remote_candidate(agent, sdp);
 }
 
-JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server) {
+JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent,
+                                       const juice_turn_server_t *turn_server) {
 	if (!agent || !turn_server)
 		return JUICE_ERR_INVALID;
 
@@ -89,15 +91,30 @@ JUICE_EXPORT int juice_send(juice_agent_t *agent, const char *data, size_t size)
 }
 
 JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, size_t size, int ds) {
-	if (!agent || (!data && size))
+	juice_datagram_t datagram = {data, size, ds};
+	int ret = juice_send_batch(agent, &datagram, 1);
+	return ret == 1 ? JUICE_ERR_SUCCESS : ret;
+}
+
+JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *datagrams,
+                                  size_t count) {
+	if (!agent || (!datagrams && count) || count > INT_MAX)
 		return JUICE_ERR_INVALID;
 
-	int ret = agent_send(agent, data, size, ds);
-	if(ret >= 0)
-		return JUICE_ERR_SUCCESS;
-	if(ret == -SEAGAIN || ret == -SEWOULDBLOCK)
+	for (size_t i = 0; i < count; ++i)
+		if ((!datagrams[i].data && datagrams[i].size) || datagrams[i].ds < 0 ||
+		    datagrams[i].ds > 0xFF)
+			return JUICE_ERR_INVALID;
+
+	if (count == 0)
+		return 0;
+
+	int ret = agent_send(agent, datagrams, count);
+	if (ret >= 0)
+		return ret;
+	if (ret == -SEAGAIN || ret == -SEWOULDBLOCK)
 		return JUICE_ERR_AGAIN;
-	if(ret == -SEMSGSIZE)
+	if (ret == -SEMSGSIZE)
 		return JUICE_ERR_TOO_LARGE;
 	return JUICE_ERR_FAILED;
 }
@@ -140,8 +157,7 @@ JUICE_EXPORT int juice_get_selected_addresses(juice_agent_t *agent, char *local,
 	return JUICE_ERR_SUCCESS;
 }
 
-int juice_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd)
-{
+int juice_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd) {
 	if (!ufrag || !pwd)
 		return JUICE_ERR_INVALID;
 
@@ -217,8 +233,7 @@ JUICE_EXPORT int juice_server_add_credentials(juice_server_t *server,
 #endif
 }
 
-int juice_set_ice_tcp_mode(juice_agent_t *agent, juice_ice_tcp_mode_t ice_tcp_mode)
-{
+int juice_set_ice_tcp_mode(juice_agent_t *agent, juice_ice_tcp_mode_t ice_tcp_mode) {
 	if (!agent)
 		return JUICE_ERR_INVALID;
 

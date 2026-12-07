@@ -6,6 +6,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// Feature test macro required to declare sendmmsg(), to be defined before any system header, see
+// https://man7.org/linux/man-pages/man2/sendmmsg.2.html
+// https://sourceware.org/glibc/manual/latest/html_node/Feature-Test-Macros.html
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "udp.h"
 #include "addr.h"
 #include "log.h"
@@ -16,6 +23,371 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+#ifndef HAVE_SENDMMSG
+// Android libc provides sendmmsg() since API level 21, see
+// https://android.googlesource.com/platform/bionic/+/main/docs/status.md
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#define HAVE_SENDMMSG 1
+#else
+#define HAVE_SENDMMSG 0
+#endif
+#endif
+
+#if defined(_WIN32) || HAVE_SENDMMSG
+#define HAVE_BATCH_SEND 1
+#else
+#define HAVE_BATCH_SEND 0
+#endif
+
+#if HAVE_SENDMMSG && defined(__linux__)
+#define HAVE_DS_CONTROL_MESSAGE 1
+#define HAVE_UDP_SEGMENT 1
+#else
+#define HAVE_DS_CONTROL_MESSAGE 0
+#define HAVE_UDP_SEGMENT 0
+#endif
+
+#if HAVE_BATCH_SEND
+
+#ifdef _WIN32
+#include <mswsock.h>
+
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
+#endif
+
+#if HAVE_UDP_SEGMENT
+#include <netinet/udp.h>
+
+// From the Linux user API, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/udp.h
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+
+// UDP_MAX_SEGMENTS before Linux 6.9, which raised it to 128, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/udp.h?h=v6.8
+#define UDP_SEGMENT_MAX_SEGMENTS 64
+
+// Before Linux 5.16, the IP and UDP headers count in the UDP_MAX_SEGMENTS limit, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=158390e45612
+#define UDP_SEGMENT_MAX_HEADERS_SIZE 48 // IPv6 and UDP headers
+#endif
+
+// Conservative limit: Microsoft documents no limit on the total size of a send with
+// UDP_SEND_MSG_SIZE, and MsQuic sends up to CXPLAT_LARGE_SEND_BUFFER_SIZE (0xFFFF) bytes, see
+// https://github.com/microsoft/msquic/blob/819b362c961b9090d080ff18fffa6df205702f0f/src/platform/datapath_winuser.c#L57-L59
+// Linux limits a segmented send to IP_MAX_MTU (0xFFFF) bytes with headers, see __ip_append_data()
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/ip_output.c
+#define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
+
+#define BATCH_SEND_MAX_DATAGRAMS 64
+
+enum { BATCH_SEND_SUPPORT_UNKNOWN = 0, BATCH_SEND_SUPPORTED, BATCH_SEND_UNSUPPORTED };
+
+#if defined(_WIN32) && defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
+static atomic(int) batch_send_support = BATCH_SEND_UNSUPPORTED;
+#else
+static atomic(int) batch_send_support = BATCH_SEND_SUPPORT_UNKNOWN;
+#endif
+
+static void probe_batch_send_support_once(socket_t sock) {
+	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORT_UNKNOWN)
+		return;
+
+#ifdef _WIN32
+	DWORD max_message_size = 0;
+	int len = sizeof(max_message_size);
+	bool supported =
+	    getsockopt(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, (char *)&max_message_size, &len) == 0;
+#else
+	// Without messages, the kernel only checks the socket and returns 0, see __sys_sendmmsg() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c
+	bool supported = sendmmsg(sock, NULL, 0, 0) == 0;
+#endif
+	JLOG_DEBUG("Batch send is %s", supported ? "supported" : "not supported");
+	atomic_store(&batch_send_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
+}
+
+#if HAVE_UDP_SEGMENT
+#if defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
+static atomic(int) udp_segment_support = BATCH_SEND_UNSUPPORTED;
+#else
+static atomic(int) udp_segment_support = BATCH_SEND_SUPPORT_UNKNOWN;
+#endif
+
+static void probe_udp_segment_support_once(socket_t sock) {
+	if (atomic_load(&udp_segment_support) != BATCH_SEND_SUPPORT_UNKNOWN)
+		return;
+
+	// Before Linux 4.18, which added udp_cmsg_send(), the UDP_SEGMENT control message is ignored
+	// and a run would be sent as a single datagram, so the socket option is checked instead, see
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/udp.c?h=v4.18
+	int segment_size = 0;
+	socklen_t len = sizeof(segment_size);
+	bool supported = getsockopt(sock, IPPROTO_UDP, UDP_SEGMENT, &segment_size, &len) == 0;
+	JLOG_DEBUG("UDP Generic Segmentation Offload is %s", supported ? "supported" : "not supported");
+	atomic_store(&udp_segment_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
+}
+
+static size_t count_segmentable_datagrams(const juice_datagram_t *datagrams, size_t count,
+                                          bool ds_per_datagram) {
+	if (atomic_load(&udp_segment_support) != BATCH_SEND_SUPPORTED)
+		return 1;
+
+	size_t segment_size = datagrams[0].size;
+	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+		return 1;
+
+	// As with UDP Send Offload, every datagram of the run must have the segment size, except the
+	// last one which may be shorter, and a single control message carries the run DS
+	size_t max_payload_size =
+	    segment_size * UDP_SEGMENT_MAX_SEGMENTS - UDP_SEGMENT_MAX_HEADERS_SIZE;
+	size_t total_size = segment_size;
+	size_t segmentable = 1;
+	while (segmentable < count && segmentable < UDP_SEGMENT_MAX_SEGMENTS) {
+		const juice_datagram_t *next = datagrams + segmentable;
+		if ((ds_per_datagram && next->ds != datagrams[0].ds) || next->size == 0 ||
+		    next->size > segment_size || total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE ||
+		    total_size + next->size > max_payload_size)
+			break;
+
+		total_size += next->size;
+		++segmentable;
+		if (next->size < segment_size)
+			break;
+	}
+	return segmentable;
+}
+
+static bool is_udp_segment_error(int error) {
+	// EINVAL when a segment exceeds the path MTU, EIO without checksum offload before Linux 6.11 or
+	// on IPsec routes, see udp_send_skb() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/udp.c?h=v6.10
+	return error == EINVAL || error == EIO;
+}
+#endif
+
+static bool is_batch_send_unsupported_error(int error) {
+#ifdef _WIN32
+	return error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAENOPROTOOPT;
+#else
+	return error == ENOSYS;
+#endif
+}
+
+#if HAVE_DS_CONTROL_MESSAGE
+static atomic(bool) ds_control_message_supported = true;
+#endif
+
+static bool is_ds_control_message_supported(void) {
+#if HAVE_DS_CONTROL_MESSAGE
+	return atomic_load(&ds_control_message_supported);
+#else
+	return false;
+#endif
+}
+
+static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_t count,
+                                        bool mixed_ds_allowed) {
+	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORTED)
+		return 1;
+
+#ifdef _WIN32
+	size_t segment_size = datagrams[0].size;
+	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+		return 1;
+
+	// The stack splits the buffer every segment_size bytes, so every datagram of the run must have
+	// this size, except the last one which may be shorter. A larger datagram would be split in two.
+	size_t total_size = segment_size;
+	size_t batchable = 1;
+	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS) {
+		const juice_datagram_t *next = datagrams + batchable;
+		if ((!mixed_ds_allowed && next->ds != datagrams[0].ds) || next->size == 0 ||
+		    next->size > segment_size || total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+			break;
+
+		total_size += next->size;
+		++batchable;
+		if (next->size < segment_size)
+			break;
+	}
+	return batchable;
+#else
+	size_t batchable = 1;
+	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS &&
+	       (mixed_ds_allowed || datagrams[batchable].ds == datagrams[0].ds))
+		++batchable;
+
+	return batchable;
+#endif
+}
+
+#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
+typedef union control_buffer {
+	struct cmsghdr header;
+	char buffer[CMSG_SPACE(sizeof(int)) * 2 + CMSG_SPACE(sizeof(uint16_t))];
+} control_buffer_t;
+
+static void append_control_message(struct msghdr *message, int level, int type, const void *data,
+                                   size_t size) {
+	struct cmsghdr *control =
+	    (struct cmsghdr *)((char *)message->msg_control + message->msg_controllen);
+	control->cmsg_level = level;
+	control->cmsg_type = type;
+	control->cmsg_len = CMSG_LEN(size);
+	memcpy(CMSG_DATA(control), data, size);
+	message->msg_controllen += CMSG_SPACE(size);
+}
+#endif
+
+#if HAVE_DS_CONTROL_MESSAGE
+static void append_ds_control_messages(struct msghdr *message, int ds) {
+	// IPv4 sending ignores IPv6 control messages and IPv6 sending ignores IPv4 ones, so both are
+	// attached whatever the destination family, see ip_cmsg_send() and ip6_datagram_send_ctl() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/ip_sockglue.c
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/datagram.c
+	append_control_message(message, IPPROTO_IP, IP_TOS, &ds, sizeof(ds));
+	append_control_message(message, IPPROTO_IPV6, IPV6_TCLASS, &ds, sizeof(ds));
+}
+#endif
+
+#ifdef _WIN32
+static int send_with_send_offload(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                                  const addr_record_t *dst) {
+	WSABUF buffers[BATCH_SEND_MAX_DATAGRAMS];
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].buf = (CHAR *)datagrams[i].data;
+		buffers[i].len = (ULONG)datagrams[i].size;
+	}
+
+	union {
+		WSACMSGHDR header;
+		char buffer[WSA_CMSG_SPACE(sizeof(DWORD))];
+	} control;
+	memset(&control, 0, sizeof(control));
+
+	WSAMSG message;
+	memset(&message, 0, sizeof(message));
+	message.name = (LPSOCKADDR)&dst->addr;
+	message.namelen = dst->len;
+	message.lpBuffers = buffers;
+	message.dwBufferCount = (ULONG)count;
+	message.Control.buf = control.buffer;
+	message.Control.len = sizeof(control.buffer);
+
+	DWORD segment_size = (DWORD)datagrams[0].size;
+	WSACMSGHDR *segment_size_header = WSA_CMSG_FIRSTHDR(&message);
+	segment_size_header->cmsg_level = IPPROTO_UDP;
+	segment_size_header->cmsg_type = UDP_SEND_MSG_SIZE;
+	segment_size_header->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+	memcpy(WSA_CMSG_DATA(segment_size_header), &segment_size, sizeof(segment_size));
+
+	DWORD sent_size = 0;
+	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL) == 0 ? (int)count : -1;
+}
+#else
+static int send_with_sendmmsg(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                              const addr_record_t *dst, bool ds_per_datagram) {
+	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
+	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
+#if HAVE_DS_CONTROL_MESSAGE
+	control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
+#else
+	(void)ds_per_datagram;
+#endif
+	memset(messages, 0, count * sizeof(*messages));
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].iov_base = (void *)datagrams[i].data;
+		buffers[i].iov_len = datagrams[i].size;
+
+		struct msghdr *message = &messages[i].msg_hdr;
+		message->msg_name = (void *)&dst->addr;
+		message->msg_namelen = dst->len;
+		message->msg_iov = buffers + i;
+		message->msg_iovlen = 1;
+#if HAVE_DS_CONTROL_MESSAGE
+		message->msg_control = controls[i].buffer;
+		if (ds_per_datagram)
+			append_ds_control_messages(message, datagrams[i].ds);
+#endif
+	}
+	return sendmmsg(sock, messages, (unsigned int)count, 0);
+}
+
+#if HAVE_UDP_SEGMENT
+static int send_with_segmentation_offload(socket_t sock, const juice_datagram_t *datagrams,
+                                          size_t count, const addr_record_t *dst,
+                                          bool ds_per_datagram) {
+	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
+	size_t message_datagram_counts[BATCH_SEND_MAX_DATAGRAMS];
+	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
+	control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].iov_base = (void *)datagrams[i].data;
+		buffers[i].iov_len = datagrams[i].size;
+	}
+
+	memset(messages, 0, count * sizeof(*messages));
+	size_t message_count = 0;
+	size_t first = 0;
+	while (first < count) {
+		size_t segmentable =
+		    count_segmentable_datagrams(datagrams + first, count - first, ds_per_datagram);
+		struct msghdr *message = &messages[message_count].msg_hdr;
+		message->msg_name = (void *)&dst->addr;
+		message->msg_namelen = dst->len;
+		message->msg_iov = buffers + first;
+		message->msg_iovlen = segmentable;
+		message->msg_control = controls[message_count].buffer;
+#if HAVE_DS_CONTROL_MESSAGE
+		if (ds_per_datagram)
+			append_ds_control_messages(message, datagrams[first].ds);
+#endif
+		if (segmentable > 1) {
+			uint16_t segment_size = (uint16_t)datagrams[first].size;
+			append_control_message(message, IPPROTO_UDP, UDP_SEGMENT, &segment_size,
+			                       sizeof(segment_size));
+		}
+		message_datagram_counts[message_count++] = segmentable;
+		first += segmentable;
+	}
+
+	int sent_messages = sendmmsg(sock, messages, (unsigned int)message_count, 0);
+	if (sent_messages <= 0)
+		return sent_messages;
+
+	size_t sent = 0;
+	for (int i = 0; i < sent_messages; ++i)
+		sent += message_datagram_counts[i];
+
+	return (int)sent;
+}
+#endif
+#endif
+
+static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                                    const addr_record_t *dst, bool ds_per_datagram,
+                                    bool segmentation_allowed) {
+#ifdef _WIN32
+	(void)ds_per_datagram;
+	(void)segmentation_allowed;
+	return send_with_send_offload(sock, datagrams, count, dst);
+#else
+#if HAVE_UDP_SEGMENT
+	if (segmentation_allowed && atomic_load(&udp_segment_support) == BATCH_SEND_SUPPORTED)
+		return send_with_segmentation_offload(sock, datagrams, count, dst, ds_per_datagram);
+#else
+	(void)segmentation_allowed;
+#endif
+	return send_with_sendmmsg(sock, datagrams, count, dst, ds_per_datagram);
+#endif
+}
+
+#endif
 
 static struct addrinfo *find_family(struct addrinfo *ai_list, int family) {
 	struct addrinfo *ai = ai_list;
@@ -58,7 +430,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 	if (ai->ai_family == AF_INET6)
 		setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&disabled, sizeof(disabled));
 
-		// Set DF flag
+	// Set DF flag
 #ifndef NO_PMTUDISC
 	const sockopt_t val = IP_PMTUDISC_DO;
 	setsockopt(sock, IPPROTO_IP, IP_MTU_DISCOVER, (const char *)&val, sizeof(val));
@@ -82,6 +454,13 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 	const sockopt_t buffer_size = 1 * 1024 * 1024;
 	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
 	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
+
+#if HAVE_BATCH_SEND
+	probe_batch_send_support_once(sock);
+#endif
+#if HAVE_UDP_SEGMENT
+	probe_udp_segment_support_once(sock);
+#endif
 
 	ctl_t nbio = 1;
 	if (ioctlsocket(sock, FIONBIO, &nbio)) {
@@ -207,24 +586,100 @@ int udp_recvfrom(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 }
 
 int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t *dst) {
-	return udp_sendto_family(sock, AF_UNSPEC, data, size, dst);
+	juice_datagram_t datagram = {data, size, 0};
+	int unmanaged_ds = -1;
+	int sent = udp_sendto_batch(sock, AF_UNSPEC, &datagram, 1, dst, &unmanaged_ds);
+	return sent == 1 ? (int)size : -1;
 }
 
-int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
-                      const addr_record_t *dst) {
+static void update_socket_ds(socket_t sock, int ds, int *current_socket_ds) {
+	if (*current_socket_ds >= 0 && *current_socket_ds != ds) {
+		JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
+		*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
+	}
+}
+
+int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *datagrams,
+                     size_t count, const addr_record_t *dst, int *current_socket_ds) {
 #ifndef __linux__
 	if (sock_family == AF_UNSPEC)
 		sock_family = udp_get_family(sock);
 
-	addr_record_t tmp = *dst;
+	addr_record_t mapped_dst = *dst;
 	if (sock_family == AF_INET6)
-		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
+		addr_map_inet6_v4mapped(&mapped_dst.addr, &mapped_dst.len);
 
-	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+	dst = &mapped_dst;
 #else
 	(void)sock_family;
-	return sendto(sock, data, size, 0, (const struct sockaddr *)&dst->addr, dst->len);
 #endif
+
+	if (count == 0)
+		return 0;
+
+	size_t sent = 0;
+#if HAVE_BATCH_SEND
+	bool segmentation_allowed = true;
+#endif
+	while (sent < count) {
+#if HAVE_BATCH_SEND
+		bool ds_per_datagram = *current_socket_ds >= 0 && is_ds_control_message_supported();
+		bool mixed_ds_allowed = ds_per_datagram || *current_socket_ds < 0;
+		size_t batchable =
+		    count_batchable_datagrams(datagrams + sent, count - sent, mixed_ds_allowed);
+		if (batchable > 1) {
+			if (!ds_per_datagram)
+				update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
+
+			int ret = send_batchable_datagrams(sock, datagrams + sent, batchable, dst,
+			                                   ds_per_datagram, segmentation_allowed);
+			if (ret > 0) {
+#if HAVE_UDP_SEGMENT
+				if (!segmentation_allowed) {
+					JLOG_INFO("UDP Generic Segmentation Offload failed, disabling it");
+					atomic_store(&udp_segment_support, BATCH_SEND_UNSUPPORTED);
+				}
+#endif
+				// After a partial send, the error of the next message is lost and only reported by
+				// a new call, see BUGS in https://man7.org/linux/man-pages/man2/sendmmsg.2.html
+				sent += (size_t)ret;
+				continue;
+			}
+
+			int error = sockerrno;
+#if HAVE_UDP_SEGMENT
+			if (segmentation_allowed && is_udp_segment_error(error) &&
+			    count_segmentable_datagrams(datagrams + sent, batchable, ds_per_datagram) > 1) {
+				segmentation_allowed = false;
+				continue;
+			}
+#endif
+#if HAVE_DS_CONTROL_MESSAGE
+			// Linux accepts the IP_TOS control message since version 3.13 only, see
+			// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f02db315b8d8
+			if (ds_per_datagram && error == EINVAL) {
+				JLOG_INFO("Differentiated Services control message is not supported, disabling it");
+				atomic_store(&ds_control_message_supported, false);
+				continue;
+			}
+#endif
+			if (!is_batch_send_unsupported_error(error))
+				break;
+
+			JLOG_INFO("Batch send failed, errno=%d, disabling it", error);
+			atomic_store(&batch_send_support, BATCH_SEND_UNSUPPORTED);
+			continue;
+		}
+#endif
+
+		update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
+		if (sendto(sock, datagrams[sent].data, (socklen_t)datagrams[sent].size, 0,
+		           (const struct sockaddr *)&dst->addr, dst->len) < 0)
+			break;
+
+		++sent;
+	}
+	return sent > 0 ? (int)sent : -1;
 }
 
 int udp_sendto_self(socket_t sock, const char *data, size_t size) {

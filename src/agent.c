@@ -37,6 +37,7 @@
 
 #define BUFFER_SIZE 4096
 #define DEFAULT_MAX_RECORDS_COUNT 8
+#define STACK_WRAPPED_DATAGRAMS_COUNT 16
 
 static char *alloc_string_copy(const char *orig, bool *alloc_failed) {
 	if (!orig)
@@ -672,7 +673,7 @@ int agent_set_remote_gathering_done(juice_agent_t *agent) {
 	return 0;
 }
 
-int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
+int agent_send(juice_agent_t *agent, const juice_datagram_t *datagrams, size_t count) {
 	// Try not to lock in the send path
 	agent_stun_entry_t *selected_entry = atomic_load(&agent->selected_entry);
 	if (!selected_entry) {
@@ -681,20 +682,20 @@ int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
 	}
 
 	if (selected_entry->relay_entry) {
-		// The datagram should be sent through the relay, use a channel to minimize overhead
+		// The datagrams should be sent through the relay, use a channel to minimize overhead
 		conn_lock(agent); // We have to lock
 		int ret = agent_channel_send(agent, selected_entry->relay_entry, &selected_entry->record,
-		                             data, size, ds);
+		                             datagrams, count);
 		conn_unlock(agent);
 		return ret;
 	}
 
-	return agent_direct_send(agent, &selected_entry->record, data, size, ds);
+	return agent_direct_send(agent, &selected_entry->record, datagrams, count);
 }
 
-int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
-                      int ds) {
-	return conn_send(agent, dst, data, size, ds);
+int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst,
+                      const juice_datagram_t *datagrams, size_t count) {
+	return conn_send(agent, dst, datagrams, count);
 }
 
 int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *dst,
@@ -729,33 +730,75 @@ int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr
 		return -1;
 	}
 
-	return agent_direct_send(agent, &entry->record, buffer, size, ds);
+	juice_datagram_t datagram = {buffer, size, ds};
+	return agent_direct_send(agent, &entry->record, &datagram, 1);
 }
 
 int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *record,
-                       const char *data, size_t size, int ds) {
+                       const juice_datagram_t *datagrams, size_t count) {
 	if (!entry->turn) {
 		JLOG_ERROR("Missing TURN state on relay entry");
 		return -1;
 	}
 
-	// Send ChannelBind if necessary
+	if (count == 0)
+		return 0;
+
+	// Send ChannelBind if necessary, with the Differentiated Services field of the first datagram
+	// as a batch normally comes from a single flow
 	uint16_t channel;
 	if (!turn_get_bound_channel(&entry->turn->map, record, &channel))
-		if (agent_send_turn_channel_bind_request(agent, entry, record, ds, &channel) < 0)
+		if (agent_send_turn_channel_bind_request(agent, entry, record, datagrams[0].ds, &channel) <
+		    0)
 			return -1;
 
-	JLOG_VERBOSE("Sending datagram via TURN ChannelData, channel=0x%hX, size=%d", channel, size);
+	size_t buffer_size = 0;
+	for (size_t i = 0; i < count; ++i)
+		buffer_size += sizeof(struct channel_data_header) + datagrams[i].size;
 
-	// Send the data wrapped as ChannelData
-	char buffer[BUFFER_SIZE];
-	int len = turn_wrap_channel_data(buffer, BUFFER_SIZE, data, size, channel);
-	if (len <= 0) {
-		JLOG_ERROR("TURN ChannelData wrapping failed");
-		return -1;
+	JLOG_VERBOSE("Sending %d datagrams via TURN ChannelData, channel=0x%hX, size=%zu", (int)count,
+	             channel, buffer_size);
+
+	char stack_buffer[BUFFER_SIZE];
+	juice_datagram_t stack_wrapped_datagrams[STACK_WRAPPED_DATAGRAMS_COUNT];
+	char *buffer = buffer_size <= BUFFER_SIZE ? stack_buffer : malloc(buffer_size);
+	juice_datagram_t *wrapped_datagrams = count <= STACK_WRAPPED_DATAGRAMS_COUNT
+	                                          ? stack_wrapped_datagrams
+	                                          : malloc(count * sizeof(juice_datagram_t));
+	int ret = -1;
+	if (!buffer || !wrapped_datagrams) {
+		JLOG_ERROR("Memory allocation failed for TURN ChannelData");
+		goto cleanup;
 	}
 
-	return agent_direct_send(agent, &entry->record, buffer, len, ds);
+	char *position = buffer;
+	size_t wrapped_count = 0;
+	while (wrapped_count < count) {
+		const juice_datagram_t *datagram = datagrams + wrapped_count;
+		int len = turn_wrap_channel_data(position, (size_t)(buffer + buffer_size - position),
+		                                 datagram->data, datagram->size, channel);
+		if (len <= 0) {
+			JLOG_ERROR("TURN ChannelData wrapping failed");
+			break;
+		}
+
+		juice_datagram_t *wrapped = wrapped_datagrams + wrapped_count;
+		wrapped->data = position;
+		wrapped->size = (size_t)len;
+		wrapped->ds = datagram->ds;
+		position += len;
+		++wrapped_count;
+	}
+
+	if (wrapped_count > 0)
+		ret = agent_direct_send(agent, &entry->record, wrapped_datagrams, wrapped_count);
+
+cleanup:
+	if (buffer != stack_buffer)
+		free(buffer);
+	if (wrapped_datagrams != stack_wrapped_datagrams)
+		free(wrapped_datagrams);
+	return ret;
 }
 
 juice_state_t agent_get_state(juice_agent_t *agent) {
@@ -1781,12 +1824,14 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 		return -1;
 	}
 
+	juice_datagram_t datagram = {buffer, (size_t)size, 0};
+
 	if (entry->relay_entry) {
 		// The datagram must be sent through the relay
 		JLOG_DEBUG("Sending STUN message via relay");
 		int ret;
 		if (entry->pair && entry->pair->nominated)
-			ret = agent_channel_send(agent, entry->relay_entry, &entry->record, buffer, size, 0);
+			ret = agent_channel_send(agent, entry->relay_entry, &entry->record, &datagram, 1);
 		else
 			ret = agent_relay_send(agent, entry->relay_entry, &entry->record, buffer, size, 0);
 
@@ -1798,7 +1843,7 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 	}
 
 	// Direct send
-	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
+	int ret = agent_direct_send(agent, &entry->record, &datagram, 1);
 	if (ret < 0) {
 		if (ret == -SENETUNREACH)
 			JLOG_INFO("STUN binding failed: Network unreachable");
@@ -2036,7 +2081,8 @@ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entr
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, 0) < 0) {
+	juice_datagram_t datagram = {buffer, (size_t)size, 0};
+	if (agent_direct_send(agent, &entry->record, &datagram, 1) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
@@ -2133,7 +2179,8 @@ int agent_send_turn_create_permission_request(juice_agent_t *agent, agent_stun_e
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	juice_datagram_t datagram = {buffer, (size_t)size, ds};
+	if (agent_direct_send(agent, &entry->record, &datagram, 1) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
@@ -2241,7 +2288,8 @@ int agent_send_turn_channel_bind_request(juice_agent_t *agent, agent_stun_entry_
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	juice_datagram_t datagram = {buffer, (size_t)size, ds};
+	if (agent_direct_send(agent, &entry->record, &datagram, 1) < 0) {
 		JLOG_WARN("STUN message send failed");
 		return -1;
 	}
