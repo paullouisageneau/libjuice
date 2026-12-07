@@ -40,6 +40,12 @@
 #define HAVE_BATCH_SEND 0
 #endif
 
+#if HAVE_SENDMMSG && defined(IP_TOS) && defined(IPV6_TCLASS)
+#define HAVE_DS_CONTROL_MESSAGE 1
+#else
+#define HAVE_DS_CONTROL_MESSAGE 0
+#endif
+
 #if HAVE_BATCH_SEND
 
 #ifdef _WIN32
@@ -88,11 +94,26 @@ static bool is_batch_send_unsupported_error(int error) {
 #endif
 }
 
-static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_t count) {
+#if HAVE_DS_CONTROL_MESSAGE
+static atomic(bool) ds_control_message_supported = true;
+#endif
+
+static bool is_ds_control_message_supported(void) {
+#if HAVE_DS_CONTROL_MESSAGE
+	return atomic_load(&ds_control_message_supported);
+#else
+	return false;
+#endif
+}
+
+static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_t count,
+                                        bool ds_per_datagram) {
 	if (atomic_load(&batch_send_support) != BATCH_SEND_SUPPORTED)
 		return 1;
 
 #ifdef _WIN32
+	(void)ds_per_datagram;
+
 	size_t segment_size = datagrams[0].size;
 	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
 		return 1;
@@ -116,16 +137,47 @@ static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_
 #else
 	size_t batchable = 1;
 	while (batchable < count && batchable < BATCH_SEND_MAX_DATAGRAMS &&
-	       datagrams[batchable].ds == datagrams[0].ds)
+	       (ds_per_datagram || datagrams[batchable].ds == datagrams[0].ds))
 		++batchable;
 
 	return batchable;
 #endif
 }
 
+#if HAVE_DS_CONTROL_MESSAGE
+typedef union ds_control_buffer {
+	struct cmsghdr header;
+	char buffer[CMSG_SPACE(sizeof(int)) * 2];
+} ds_control_buffer_t;
+
+static void fill_int_control_message(struct cmsghdr *control, int level, int type, int value) {
+	control->cmsg_level = level;
+	control->cmsg_type = type;
+	control->cmsg_len = CMSG_LEN(sizeof(value));
+	memcpy(CMSG_DATA(control), &value, sizeof(value));
+}
+
+static void attach_ds_control_messages(struct msghdr *message, ds_control_buffer_t *control,
+                                       int ds) {
+	memset(control, 0, sizeof(*control));
+	message->msg_control = control->buffer;
+	message->msg_controllen = sizeof(control->buffer);
+
+	// IPv4 sending ignores IPv6 control messages and IPv6 sending ignores IPv4 ones, so both are
+	// attached whatever the destination family, see ip_cmsg_send() and ip6_datagram_send_ctl() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/ip_sockglue.c
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/datagram.c
+	struct cmsghdr *tos = CMSG_FIRSTHDR(message);
+	fill_int_control_message(tos, IPPROTO_IP, IP_TOS, ds);
+	struct cmsghdr *traffic_class = CMSG_NXTHDR(message, tos);
+	fill_int_control_message(traffic_class, IPPROTO_IPV6, IPV6_TCLASS, ds);
+}
+#endif
+
 static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
-                                    const addr_record_t *dst) {
+                                    const addr_record_t *dst, bool ds_per_datagram) {
 #ifdef _WIN32
+	(void)ds_per_datagram;
 	WSABUF buffers[BATCH_SEND_MAX_DATAGRAMS];
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].buf = (CHAR *)datagrams[i].data;
@@ -159,14 +211,25 @@ static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datag
 #else
 	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
 	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
+#if HAVE_DS_CONTROL_MESSAGE
+	ds_control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
+#else
+	(void)ds_per_datagram;
+#endif
 	memset(messages, 0, count * sizeof(*messages));
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].iov_base = (void *)datagrams[i].data;
 		buffers[i].iov_len = datagrams[i].size;
-		messages[i].msg_hdr.msg_name = (void *)&dst->addr;
-		messages[i].msg_hdr.msg_namelen = dst->len;
-		messages[i].msg_hdr.msg_iov = buffers + i;
-		messages[i].msg_hdr.msg_iovlen = 1;
+
+		struct msghdr *message = &messages[i].msg_hdr;
+		message->msg_name = (void *)&dst->addr;
+		message->msg_namelen = dst->len;
+		message->msg_iov = buffers + i;
+		message->msg_iovlen = 1;
+#if HAVE_DS_CONTROL_MESSAGE
+		if (ds_per_datagram)
+			attach_ds_control_messages(message, controls + i, datagrams[i].ds);
+#endif
 	}
 	return sendmmsg(sock, messages, (unsigned int)count, 0);
 #endif
@@ -374,6 +437,13 @@ int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t
 	return sent == 1 ? (int)size : -1;
 }
 
+static void update_socket_ds(socket_t sock, int ds, int *current_socket_ds) {
+	if (*current_socket_ds >= 0 && *current_socket_ds != ds) {
+		JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
+		*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
+	}
+}
+
 int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *datagrams,
                      size_t count, const addr_record_t *dst, int *current_socket_ds) {
 #ifndef __linux__
@@ -394,16 +464,16 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 
 	size_t sent = 0;
 	while (sent < count) {
-		int ds = datagrams[sent].ds;
-		if (*current_socket_ds >= 0 && *current_socket_ds != ds) {
-			JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-			*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
-		}
-
 #if HAVE_BATCH_SEND
-		size_t batchable = count_batchable_datagrams(datagrams + sent, count - sent);
+		bool ds_per_datagram = *current_socket_ds >= 0 && is_ds_control_message_supported();
+		size_t batchable =
+		    count_batchable_datagrams(datagrams + sent, count - sent, ds_per_datagram);
 		if (batchable > 1) {
-			int ret = send_batchable_datagrams(sock, datagrams + sent, batchable, dst);
+			if (!ds_per_datagram)
+				update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
+
+			int ret =
+			    send_batchable_datagrams(sock, datagrams + sent, batchable, dst, ds_per_datagram);
 			if (ret > 0) {
 				sent += (size_t)ret;
 				if ((size_t)ret < batchable)
@@ -413,6 +483,15 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 			}
 
 			int error = sockerrno;
+#if HAVE_DS_CONTROL_MESSAGE
+			// Linux accepts the IP_TOS control message since version 3.13 only, see
+			// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f02db315b8d8
+			if (ds_per_datagram && error == EINVAL) {
+				JLOG_INFO("Differentiated Services control message is not supported, disabling it");
+				atomic_store(&ds_control_message_supported, false);
+				continue;
+			}
+#endif
 			if (!is_batch_send_unsupported_error(error))
 				break;
 
@@ -422,6 +501,7 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 		}
 #endif
 
+		update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
 		if (sendto(sock, datagrams[sent].data, (socklen_t)datagrams[sent].size, 0,
 		           (const struct sockaddr *)&dst->addr, dst->len) < 0)
 			break;
