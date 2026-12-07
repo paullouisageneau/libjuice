@@ -105,19 +105,17 @@ JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *
 		if (!datagrams[i].data && datagrams[i].size)
 			return JUICE_ERR_INVALID;
 
-	for (size_t i = 0; i < count; ++i) {
-		int ret = agent_send(agent, datagrams[i].data, datagrams[i].size, datagrams[i].ds);
-		if (ret < 0) {
-			if (i > 0)
-				return (int)i;
-			if (ret == -SEAGAIN || ret == -SEWOULDBLOCK)
-				return JUICE_ERR_AGAIN;
-			if (ret == -SEMSGSIZE)
-				return JUICE_ERR_TOO_LARGE;
-			return JUICE_ERR_FAILED;
-		}
-	}
-	return (int)count;
+	if (count == 0)
+		return 0;
+
+	int ret = agent_send(agent, datagrams, count);
+	if (ret >= 0)
+		return ret;
+	if (ret == -SEAGAIN || ret == -SEWOULDBLOCK)
+		return JUICE_ERR_AGAIN;
+	if (ret == -SEMSGSIZE)
+		return JUICE_ERR_TOO_LARGE;
+	return JUICE_ERR_FAILED;
 }
 
 JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent) { return agent_get_state(agent); }
