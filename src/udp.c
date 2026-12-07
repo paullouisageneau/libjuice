@@ -56,11 +56,6 @@
 #ifndef UDP_SEND_MSG_SIZE
 #define UDP_SEND_MSG_SIZE 2
 #endif
-
-// Conservative limit: Microsoft documents no limit on the total size of a send with
-// UDP_SEND_MSG_SIZE, and MsQuic sends up to CXPLAT_LARGE_SEND_BUFFER_SIZE (0xFFFF) bytes, see
-// https://github.com/microsoft/msquic/blob/819b362c961b9090d080ff18fffa6df205702f0f/src/platform/datapath_winuser.c#L57-L59
-#define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
 #endif
 
 #if HAVE_UDP_SEGMENT
@@ -71,7 +66,22 @@
 #ifndef UDP_SEGMENT
 #define UDP_SEGMENT 103
 #endif
+
+// UDP_MAX_SEGMENTS before Linux 6.9, which raised it to 128, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/udp.h?h=v6.8
+#define UDP_SEGMENT_MAX_SEGMENTS 64
+
+// Before Linux 5.16, the IP and UDP headers count in the UDP_MAX_SEGMENTS limit, see
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=158390e45612
+#define UDP_SEGMENT_MAX_HEADERS_SIZE 48 // IPv6 and UDP headers
 #endif
+
+// Conservative limit: Microsoft documents no limit on the total size of a send with
+// UDP_SEND_MSG_SIZE, and MsQuic sends up to CXPLAT_LARGE_SEND_BUFFER_SIZE (0xFFFF) bytes, see
+// https://github.com/microsoft/msquic/blob/819b362c961b9090d080ff18fffa6df205702f0f/src/platform/datapath_winuser.c#L57-L59
+// Linux limits a segmented send to IP_MAX_MTU (0xFFFF) bytes with headers, see __ip_append_data()
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/ip_output.c
+#define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
 
 #define BATCH_SEND_MAX_DATAGRAMS 64
 
@@ -120,6 +130,43 @@ static void probe_udp_segment_support_once(socket_t sock) {
 	bool supported = getsockopt(sock, IPPROTO_UDP, UDP_SEGMENT, &segment_size, &len) == 0;
 	JLOG_DEBUG("UDP Generic Segmentation Offload is %s", supported ? "supported" : "not supported");
 	atomic_store(&udp_segment_support, supported ? BATCH_SEND_SUPPORTED : BATCH_SEND_UNSUPPORTED);
+}
+
+static size_t count_segmentable_datagrams(const juice_datagram_t *datagrams, size_t count,
+                                          bool ds_per_datagram) {
+	if (atomic_load(&udp_segment_support) != BATCH_SEND_SUPPORTED)
+		return 1;
+
+	size_t segment_size = datagrams[0].size;
+	if (segment_size == 0 || segment_size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+		return 1;
+
+	// As with UDP Send Offload, every datagram of the run must have the segment size, except the
+	// last one which may be shorter, and a single control message carries the run DS
+	size_t max_payload_size =
+	    segment_size * UDP_SEGMENT_MAX_SEGMENTS - UDP_SEGMENT_MAX_HEADERS_SIZE;
+	size_t total_size = segment_size;
+	size_t segmentable = 1;
+	while (segmentable < count && segmentable < UDP_SEGMENT_MAX_SEGMENTS) {
+		const juice_datagram_t *next = datagrams + segmentable;
+		if ((ds_per_datagram && next->ds != datagrams[0].ds) || next->size == 0 ||
+		    next->size > segment_size || total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE ||
+		    total_size + next->size > max_payload_size)
+			break;
+
+		total_size += next->size;
+		++segmentable;
+		if (next->size < segment_size)
+			break;
+	}
+	return segmentable;
+}
+
+static bool is_udp_segment_error(int error) {
+	// EINVAL when a segment exceeds the path MTU, EIO without checksum offload before Linux 6.11 or
+	// on IPsec routes, see udp_send_skb() in
+	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/udp.c?h=v6.10
+	return error == EINVAL || error == EIO;
 }
 #endif
 
@@ -179,40 +226,41 @@ static size_t count_batchable_datagrams(const juice_datagram_t *datagrams, size_
 #endif
 }
 
-#if HAVE_DS_CONTROL_MESSAGE
-typedef union ds_control_buffer {
+#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
+typedef union control_buffer {
 	struct cmsghdr header;
-	char buffer[CMSG_SPACE(sizeof(int)) * 2];
-} ds_control_buffer_t;
+	char buffer[CMSG_SPACE(sizeof(int)) * 2 + CMSG_SPACE(sizeof(uint16_t))];
+} control_buffer_t;
 
-static void fill_int_control_message(struct cmsghdr *control, int level, int type, int value) {
+static void append_control_message(struct msghdr *message, int level, int type, const void *data,
+                                   size_t size) {
+	struct cmsghdr *control =
+	    (struct cmsghdr *)((char *)message->msg_control + message->msg_controllen);
 	control->cmsg_level = level;
 	control->cmsg_type = type;
-	control->cmsg_len = CMSG_LEN(sizeof(value));
-	memcpy(CMSG_DATA(control), &value, sizeof(value));
+	control->cmsg_len = CMSG_LEN(size);
+	memcpy(CMSG_DATA(control), data, size);
+	message->msg_controllen += CMSG_SPACE(size);
 }
+#endif
 
-static void attach_ds_control_messages(struct msghdr *message, ds_control_buffer_t *control,
-                                       int ds) {
-	memset(control, 0, sizeof(*control));
-	message->msg_control = control->buffer;
-	message->msg_controllen = sizeof(control->buffer);
-
+#if HAVE_DS_CONTROL_MESSAGE
+static void append_ds_control_messages(struct msghdr *message, int ds) {
 	// IPv4 sending ignores IPv6 control messages and IPv6 sending ignores IPv4 ones, so both are
 	// attached whatever the destination family, see ip_cmsg_send() and ip6_datagram_send_ctl() in
 	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv4/ip_sockglue.c
 	// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/datagram.c
-	struct cmsghdr *tos = CMSG_FIRSTHDR(message);
-	fill_int_control_message(tos, IPPROTO_IP, IP_TOS, ds);
-	struct cmsghdr *traffic_class = CMSG_NXTHDR(message, tos);
-	fill_int_control_message(traffic_class, IPPROTO_IPV6, IPV6_TCLASS, ds);
+	append_control_message(message, IPPROTO_IP, IP_TOS, &ds, sizeof(ds));
+	append_control_message(message, IPPROTO_IPV6, IPV6_TCLASS, &ds, sizeof(ds));
 }
 #endif
 
 static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datagrams, size_t count,
-                                    const addr_record_t *dst, bool ds_per_datagram) {
+                                    const addr_record_t *dst, bool ds_per_datagram,
+                                    bool segmentation_allowed) {
 #ifdef _WIN32
 	(void)ds_per_datagram;
+	(void)segmentation_allowed;
 	WSABUF buffers[BATCH_SEND_MAX_DATAGRAMS];
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].buf = (CHAR *)datagrams[i].data;
@@ -243,30 +291,67 @@ static int send_batchable_datagrams(socket_t sock, const juice_datagram_t *datag
 
 	DWORD sent_size = 0;
 	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL) == 0 ? (int)count : -1;
-#else
+#else // _WIN32
 	struct mmsghdr messages[BATCH_SEND_MAX_DATAGRAMS];
+	size_t message_datagram_counts[BATCH_SEND_MAX_DATAGRAMS];
 	struct iovec buffers[BATCH_SEND_MAX_DATAGRAMS];
-#if HAVE_DS_CONTROL_MESSAGE
-	ds_control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
+#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
+	control_buffer_t controls[BATCH_SEND_MAX_DATAGRAMS];
 #else
 	(void)ds_per_datagram;
 #endif
-	memset(messages, 0, count * sizeof(*messages));
+#if !HAVE_UDP_SEGMENT
+	(void)segmentation_allowed;
+#endif
 	for (size_t i = 0; i < count; ++i) {
 		buffers[i].iov_base = (void *)datagrams[i].data;
 		buffers[i].iov_len = datagrams[i].size;
+	}
 
-		struct msghdr *message = &messages[i].msg_hdr;
+	memset(messages, 0, count * sizeof(*messages));
+	size_t message_count = 0;
+	size_t first = 0;
+	while (first < count) {
+#if HAVE_UDP_SEGMENT
+		size_t segmentable =
+		    segmentation_allowed
+		        ? count_segmentable_datagrams(datagrams + first, count - first, ds_per_datagram)
+		        : 1;
+#else
+		size_t segmentable = 1;
+#endif
+		struct msghdr *message = &messages[message_count].msg_hdr;
 		message->msg_name = (void *)&dst->addr;
 		message->msg_namelen = dst->len;
-		message->msg_iov = buffers + i;
-		message->msg_iovlen = 1;
+		message->msg_iov = buffers + first;
+		message->msg_iovlen = segmentable;
+#if HAVE_DS_CONTROL_MESSAGE || HAVE_UDP_SEGMENT
+		message->msg_control = controls[message_count].buffer;
+#endif
 #if HAVE_DS_CONTROL_MESSAGE
 		if (ds_per_datagram)
-			attach_ds_control_messages(message, controls + i, datagrams[i].ds);
+			append_ds_control_messages(message, datagrams[first].ds);
 #endif
+#if HAVE_UDP_SEGMENT
+		if (segmentable > 1) {
+			uint16_t segment_size = (uint16_t)datagrams[first].size;
+			append_control_message(message, IPPROTO_UDP, UDP_SEGMENT, &segment_size,
+			                       sizeof(segment_size));
+		}
+#endif
+		message_datagram_counts[message_count++] = segmentable;
+		first += segmentable;
 	}
-	return sendmmsg(sock, messages, (unsigned int)count, 0);
+
+	int sent_messages = sendmmsg(sock, messages, (unsigned int)message_count, 0);
+	if (sent_messages <= 0)
+		return sent_messages;
+
+	size_t sent = 0;
+	for (int i = 0; i < sent_messages; ++i)
+		sent += message_datagram_counts[i];
+
+	return (int)sent;
 #endif
 }
 
@@ -501,6 +586,7 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 		return 0;
 
 	size_t sent = 0;
+	bool segmentation_allowed = true;
 	while (sent < count) {
 #if HAVE_BATCH_SEND
 		bool ds_per_datagram = *current_socket_ds >= 0 && is_ds_control_message_supported();
@@ -511,17 +597,29 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 			if (!ds_per_datagram)
 				update_socket_ds(sock, datagrams[sent].ds, current_socket_ds);
 
-			int ret =
-			    send_batchable_datagrams(sock, datagrams + sent, batchable, dst, ds_per_datagram);
+			int ret = send_batchable_datagrams(sock, datagrams + sent, batchable, dst,
+			                                   ds_per_datagram, segmentation_allowed);
 			if (ret > 0) {
+#if HAVE_UDP_SEGMENT
+				if (!segmentation_allowed) {
+					JLOG_INFO("UDP Generic Segmentation Offload failed, disabling it");
+					atomic_store(&udp_segment_support, BATCH_SEND_UNSUPPORTED);
+				}
+#endif
+				// After a partial send, the error of the next message is lost and only reported by
+				// a new call, see BUGS in https://man7.org/linux/man-pages/man2/sendmmsg.2.html
 				sent += (size_t)ret;
-				if ((size_t)ret < batchable)
-					break;
-
 				continue;
 			}
 
 			int error = sockerrno;
+#if HAVE_UDP_SEGMENT
+			if (segmentation_allowed && is_udp_segment_error(error) &&
+			    count_segmentable_datagrams(datagrams + sent, batchable, ds_per_datagram) > 1) {
+				segmentation_allowed = false;
+				continue;
+			}
+#endif
 #if HAVE_DS_CONTROL_MESSAGE
 			// Linux accepts the IP_TOS control message since version 3.13 only, see
 			// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f02db315b8d8
