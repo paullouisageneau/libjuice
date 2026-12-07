@@ -102,7 +102,8 @@ JUICE_EXPORT int juice_send_batch(juice_agent_t *agent, const juice_datagram_t *
 		return JUICE_ERR_INVALID;
 
 	for (size_t i = 0; i < count; ++i)
-		if (!datagrams[i].data && datagrams[i].size)
+		if ((!datagrams[i].data && datagrams[i].size) || datagrams[i].ds < 0 ||
+		    datagrams[i].ds > 0xFF)
 			return JUICE_ERR_INVALID;
 
 	if (count == 0)

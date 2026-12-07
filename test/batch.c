@@ -283,11 +283,16 @@ static bool check_batch_between_single_sends(void) {
 }
 
 static bool check_invalid_arguments(void) {
+	const char data[] = "data";
 	juice_datagram_t empty = {NULL, 0, 0};
-	juice_datagram_t invalid = {NULL, 10, 0};
+	juice_datagram_t null_data = {NULL, 10, 0};
+	juice_datagram_t negative_ds = {data, sizeof(data), -1};
+	juice_datagram_t oversized_ds = {data, sizeof(data), 0x100};
 	return juice_send_batch(NULL, &empty, 1) == JUICE_ERR_INVALID &&
 	       juice_send_batch(sender, NULL, 1) == JUICE_ERR_INVALID &&
-	       juice_send_batch(sender, &invalid, 1) == JUICE_ERR_INVALID;
+	       juice_send_batch(sender, &null_data, 1) == JUICE_ERR_INVALID &&
+	       juice_send_batch(sender, &negative_ds, 1) == JUICE_ERR_INVALID &&
+	       juice_send_batch(sender, &oversized_ds, 1) == JUICE_ERR_INVALID;
 }
 
 typedef struct batch_check {
