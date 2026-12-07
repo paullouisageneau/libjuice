@@ -102,7 +102,11 @@ static void probe_batch_send_support_once(socket_t sock) {
 }
 
 #if HAVE_UDP_SEGMENT
+#if defined(JUICE_DISABLE_UDP_SEND_OFFLOAD) && JUICE_DISABLE_UDP_SEND_OFFLOAD
+static atomic(int) udp_segment_support = BATCH_SEND_UNSUPPORTED;
+#else
 static atomic(int) udp_segment_support = BATCH_SEND_SUPPORT_UNKNOWN;
+#endif
 
 static void probe_udp_segment_support_once(socket_t sock) {
 	if (atomic_load(&udp_segment_support) != BATCH_SEND_SUPPORT_UNKNOWN)

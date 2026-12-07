@@ -16,7 +16,7 @@ option(CLANG_TIDY "Enable clang-tidy" OFF)
 option(DISABLE_CONSENT_FRESHNESS "Disable RFC 7675 Consent Freshness" OFF)
 option(ENABLE_LOCALHOST_ADDRESS "List localhost addresses in candidates" OFF)
 option(ENABLE_LOCAL_ADDRESS_TRANSLATION "Translate local addresses to localhost" OFF)
-option(DISABLE_UDP_SEND_OFFLOAD "Disable UDP Send Offload on Windows" OFF)
+option(DISABLE_UDP_SEND_OFFLOAD "Disable UDP send offload (USO on Windows, GSO on Linux)" OFF)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
