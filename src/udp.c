@@ -19,9 +19,14 @@
 
 #ifdef _WIN32
 
+#include <mswsock.h>
+
 #ifndef UDP_SEND_MSG_SIZE
 #define UDP_SEND_MSG_SIZE 2
 #endif
+
+#define SEND_OFFLOAD_MAX_DATAGRAMS 64
+#define SEND_OFFLOAD_MAX_TOTAL_SIZE 65000
 
 enum { SEND_OFFLOAD_SUPPORT_UNKNOWN = 0, SEND_OFFLOAD_SUPPORTED, SEND_OFFLOAD_UNSUPPORTED };
 
@@ -42,6 +47,63 @@ static void probe_send_offload_support_once(socket_t sock) {
 	JLOG_DEBUG("UDP Send Offload is %s", supported ? "supported" : "not supported");
 	atomic_store(&send_offload_support,
 	             supported ? SEND_OFFLOAD_SUPPORTED : SEND_OFFLOAD_UNSUPPORTED);
+}
+
+static size_t count_offloadable_datagrams(const juice_datagram_t *datagrams, size_t count) {
+	size_t segment_size = datagrams[0].size;
+	if (atomic_load(&send_offload_support) != SEND_OFFLOAD_SUPPORTED || segment_size == 0)
+		return 1;
+
+	// The stack splits the buffer every segment_size bytes, so every datagram of the run must have
+	// this size, except the last one which may be shorter. A larger datagram would be split in two.
+	size_t total_size = segment_size;
+	size_t offloadable = 1;
+	while (offloadable < count && offloadable < SEND_OFFLOAD_MAX_DATAGRAMS) {
+		const juice_datagram_t *next = datagrams + offloadable;
+		if (next->ds != datagrams[0].ds || next->size == 0 || next->size > segment_size ||
+		    total_size + next->size > SEND_OFFLOAD_MAX_TOTAL_SIZE)
+			break;
+
+		total_size += next->size;
+		++offloadable;
+		if (next->size < segment_size)
+			break;
+	}
+	return offloadable;
+}
+
+static int send_with_offload(socket_t sock, const juice_datagram_t *datagrams, size_t count,
+                             const addr_record_t *dst) {
+	WSABUF buffers[SEND_OFFLOAD_MAX_DATAGRAMS];
+	for (size_t i = 0; i < count; ++i) {
+		buffers[i].buf = (CHAR *)datagrams[i].data;
+		buffers[i].len = (ULONG)datagrams[i].size;
+	}
+
+	union {
+		WSACMSGHDR header;
+		char buffer[WSA_CMSG_SPACE(sizeof(DWORD))];
+	} control;
+	memset(&control, 0, sizeof(control));
+
+	WSAMSG message;
+	memset(&message, 0, sizeof(message));
+	message.name = (LPSOCKADDR)&dst->addr;
+	message.namelen = dst->len;
+	message.lpBuffers = buffers;
+	message.dwBufferCount = (ULONG)count;
+	message.Control.buf = control.buffer;
+	message.Control.len = sizeof(control.buffer);
+
+	DWORD segment_size = (DWORD)datagrams[0].size;
+	WSACMSGHDR *segment_size_header = WSA_CMSG_FIRSTHDR(&message);
+	segment_size_header->cmsg_level = IPPROTO_UDP;
+	segment_size_header->cmsg_type = UDP_SEND_MSG_SIZE;
+	segment_size_header->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+	memcpy(WSA_CMSG_DATA(segment_size_header), &segment_size, sizeof(segment_size));
+
+	DWORD sent_size = 0;
+	return WSASendMsg(sock, &message, 0, &sent_size, NULL, NULL);
 }
 
 #endif
@@ -261,18 +323,42 @@ int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *dat
 	(void)sock_family;
 #endif
 
-	for (size_t i = 0; i < count; ++i) {
-		int ds = datagrams[i].ds;
+	if (count == 0)
+		return 0;
+
+	size_t sent = 0;
+	while (sent < count) {
+		int ds = datagrams[sent].ds;
 		if (*current_socket_ds >= 0 && *current_socket_ds != ds) {
 			JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
 			*current_socket_ds = udp_set_diffserv(sock, ds) == 0 ? ds : -1;
 		}
 
-		if (sendto(sock, datagrams[i].data, (socklen_t)datagrams[i].size, 0,
+#ifdef _WIN32
+		size_t offloadable = count_offloadable_datagrams(datagrams + sent, count - sent);
+		if (offloadable > 1) {
+			if (send_with_offload(sock, datagrams + sent, offloadable, dst) == 0) {
+				sent += offloadable;
+				continue;
+			}
+
+			int error = sockerrno;
+			if (error != WSAEINVAL && error != WSAEOPNOTSUPP && error != WSAENOPROTOOPT)
+				break;
+
+			JLOG_INFO("UDP Send Offload failed, errno=%d, disabling it", error);
+			atomic_store(&send_offload_support, SEND_OFFLOAD_UNSUPPORTED);
+			continue;
+		}
+#endif
+
+		if (sendto(sock, datagrams[sent].data, (socklen_t)datagrams[sent].size, 0,
 		           (const struct sockaddr *)&dst->addr, dst->len) < 0)
-			return i > 0 ? (int)i : -1;
+			break;
+
+		++sent;
 	}
-	return (int)count;
+	return sent > 0 ? (int)sent : -1;
 }
 
 int udp_sendto_self(socket_t sock, const char *data, size_t size) {
