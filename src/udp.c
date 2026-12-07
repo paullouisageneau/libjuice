@@ -87,7 +87,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 	if (ai->ai_family == AF_INET6)
 		setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&disabled, sizeof(disabled));
 
-		// Set DF flag
+	// Set DF flag
 #ifndef NO_PMTUDISC
 	const sockopt_t val = IP_PMTUDISC_DO;
 	setsockopt(sock, IPPROTO_IP, IP_MTU_DISCOVER, (const char *)&val, sizeof(val));
@@ -245,19 +245,31 @@ int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t
 
 int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
                       const addr_record_t *dst) {
+	juice_datagram_t datagram = {data, size, 0};
+	return udp_sendto_batch(sock, sock_family, &datagram, 1, dst) == 1 ? (int)size : -1;
+}
+
+int udp_sendto_batch(socket_t sock, int sock_family, const juice_datagram_t *datagrams,
+                     size_t count, const addr_record_t *dst) {
 #ifndef __linux__
 	if (sock_family == AF_UNSPEC)
 		sock_family = udp_get_family(sock);
 
-	addr_record_t tmp = *dst;
+	addr_record_t mapped_dst = *dst;
 	if (sock_family == AF_INET6)
-		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
+		addr_map_inet6_v4mapped(&mapped_dst.addr, &mapped_dst.len);
 
-	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+	dst = &mapped_dst;
 #else
 	(void)sock_family;
-	return sendto(sock, data, size, 0, (const struct sockaddr *)&dst->addr, dst->len);
 #endif
+
+	for (size_t i = 0; i < count; ++i)
+		if (sendto(sock, datagrams[i].data, (socklen_t)datagrams[i].size, 0,
+		           (const struct sockaddr *)&dst->addr, dst->len) < 0)
+			return i > 0 ? (int)i : -1;
+
+	return (int)count;
 }
 
 int udp_sendto_self(socket_t sock, const char *data, size_t size) {
