@@ -625,7 +625,7 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
 		tcp_ice_write_context_t *context = &conn_impl->tcp_ice_write_context;
 		if (!context->pending) {
 			ret = tcp_ice_write(conn_impl->tcp_sock, data, size, context);
-			if (context->pending && (ret == SEAGAIN || ret == SEWOULDBLOCK))
+			if (ret < 0 && context->pending && (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK))
 				ret = (int)size; // datagram is buffered, consider it sent
 		} else {
 			// another datagram is buffered, drop
