@@ -197,6 +197,14 @@ void agent_destroy(juice_agent_t *agent) {
 	JLOG_VERBOSE("Destroyed agent");
 }
 
+int agent_release_socket(juice_agent_t *agent, socket_t *sock) {
+	if (conn_release_socket(agent, sock) < 0)
+		return -1;
+
+	agent_destroy(agent);
+	return 0;
+}
+
 static bool has_nonnumeric_server_hostnames(const juice_config_t *config) {
 	if (config->stun_server_host && !addr_is_numeric_hostname(config->stun_server_host))
 		return true;
