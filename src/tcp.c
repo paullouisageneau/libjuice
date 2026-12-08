@@ -75,7 +75,7 @@ int tcp_ice_write(socket_t sock, const char *data, size_t size, tcp_ice_write_co
 		}
 
 		if (len < 0)
-			return len;
+			return -sockerrno;
 
 		context->bytes_written += len;
 	}

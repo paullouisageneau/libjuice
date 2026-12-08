@@ -344,7 +344,7 @@ void conn_poll_process_tcp(juice_agent_t *agent, struct pollfd *pfd) {
 				int ret = tcp_ice_write(conn_impl->tcp_sock, NULL, 0, context);
 				if (ret >= 0) {
 					JLOG_DEBUG("Finished sending ICE-TCP datagram");
-				} else if (ret == -SEAGAIN || ret == -SEWOULDBLOCK) {
+				} else if (ret != -SEAGAIN && ret != -SEWOULDBLOCK) {
 					JLOG_WARN("TCP send failed, errno=%d", -ret);
 					conn_poll_change_tcp_fail(agent);
 					return;
@@ -625,7 +625,7 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
 		tcp_ice_write_context_t *context = &conn_impl->tcp_ice_write_context;
 		if (!context->pending) {
 			ret = tcp_ice_write(conn_impl->tcp_sock, data, size, context);
-			if (context->pending && (ret == SEAGAIN || ret == SEWOULDBLOCK))
+			if (context->pending && (ret == -SEAGAIN || ret == -SEWOULDBLOCK))
 				ret = (int)size; // datagram is buffered, consider it sent
 		} else {
 			// another datagram is buffered, drop
