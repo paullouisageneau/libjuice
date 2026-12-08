@@ -344,7 +344,7 @@ void conn_poll_process_tcp(juice_agent_t *agent, struct pollfd *pfd) {
 				int ret = tcp_ice_write(conn_impl->tcp_sock, NULL, 0, context);
 				if (ret >= 0) {
 					JLOG_DEBUG("Finished sending ICE-TCP datagram");
-				} else if (ret == -SEAGAIN || ret == -SEWOULDBLOCK) {
+				} else if (ret != -SEAGAIN && ret != -SEWOULDBLOCK) {
 					JLOG_WARN("TCP send failed, errno=%d", -ret);
 					conn_poll_change_tcp_fail(agent);
 					return;
