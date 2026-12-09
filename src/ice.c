@@ -7,6 +7,7 @@
  */
 
 #include "ice.h"
+#include "addr.h"
 #include "log.h"
 #include "random.h"
 
@@ -201,6 +202,19 @@ int ice_create_local_candidate(ice_candidate_type_t type, int component, int ind
 }
 
 int ice_resolve_candidate(ice_candidate_t *candidate, ice_resolve_mode_t mode) {
+	if (mode == ICE_RESOLVE_MODE_LOOKUP) {
+		int socktype = candidate->transport == ICE_CANDIDATE_TRANSPORT_UDP ? SOCK_DGRAM : SOCK_STREAM;
+		addr_record_t records[8];
+		int count = addr_resolve(candidate->hostname, candidate->service, socktype, records, 8);
+		if (count <= 0) {
+			JLOG_INFO("Failed to resolve address: %s:%s", candidate->hostname, candidate->service);
+			candidate->resolved.len = 0;
+			return -1;
+		}
+		candidate->resolved = records[0];
+		return 0;
+	}
+
 	struct addrinfo hints;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
@@ -211,7 +225,7 @@ int ice_resolve_candidate(ice_candidate_t *candidate, ice_resolve_mode_t mode) {
 		hints.ai_socktype = SOCK_DGRAM;
 		hints.ai_protocol = IPPROTO_UDP;
 	}
-#ifdef AI_ADDRCONFIG
+#if defined(AI_ADDRCONFIG) && !defined(_WIN32)
 	hints.ai_flags = AI_ADDRCONFIG;
 #endif
 	if (mode != ICE_RESOLVE_MODE_LOOKUP)
