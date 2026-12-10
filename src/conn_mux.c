@@ -332,7 +332,7 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t 
 	return count;
 }
 
-static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t len,
+static juice_agent_t *lookup_agent(conn_registry_t *registry, const stun_message_t *msg,
                                    const addr_record_t *src) {
 	JLOG_VERBOSE("Looking up agent from address");
 
@@ -344,24 +344,18 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 		return agent;
 	}
 
-	if (!is_stun_datagram(buf, len)) {
+	if (!msg) {
 		JLOG_INFO("Got non-STUN message from unknown source address");
 		return NULL;
 	}
 
 	JLOG_VERBOSE("Looking up agent from STUN message content");
 
-	stun_message_t msg;
-	if (stun_read(buf, len, &msg) < 0) {
-		JLOG_ERROR("STUN message reading failed");
-		return NULL;
-	}
-
-	if (msg.msg_class == STUN_CLASS_REQUEST && msg.msg_method == STUN_METHOD_BINDING &&
-	    msg.has_integrity) {
+	if (msg->msg_class == STUN_CLASS_REQUEST && msg->msg_method == STUN_METHOD_BINDING &&
+	    msg->has_integrity) {
 		// Binding request from peer
 		char username[STUN_MAX_USERNAME_LEN];
-		strcpy(username, msg.credentials.username);
+		strcpy(username, msg->credentials.username);
 		char *separator = strchr(username, ':');
 		if (!separator) {
 			JLOG_WARN("STUN username invalid, username=\"%s\"", username);
@@ -402,7 +396,7 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 			return NULL;
 		}
 	} else {
-		if (!STUN_IS_RESPONSE(msg.msg_class)) {
+		if (!STUN_IS_RESPONSE(msg->msg_class)) {
 			JLOG_INFO("Got unexpected STUN message from unknown source address");
 			return NULL;
 		}
@@ -410,7 +404,7 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 		for (int i = 0; i < registry->agents_size; ++i) {
 			agent = registry->agents[i];
 			if (is_ready(agent)) {
-				if (agent_find_entry_from_transaction_id(agent, msg.transaction_id)) {
+				if (agent_find_entry_from_transaction_id(agent, msg->transaction_id)) {
 					JLOG_DEBUG("Found agent from transaction ID");
 					return agent;
 				}
@@ -447,14 +441,24 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 				JLOG_DEBUG("Demultiplexing incoming datagram from %s", src_str);
 			}
 
-			juice_agent_t *agent = lookup_agent(registry, buffer, (size_t)ret, &src);
+			stun_message_t stun_msg;
+			stun_message_t *msg = NULL;
+			if (is_stun_datagram(buffer, (size_t)ret)) {
+				if (stun_read(buffer, (size_t)ret, &stun_msg) < 0) {
+					JLOG_ERROR("STUN message reading failed");
+					continue;
+				}
+				msg = &stun_msg;
+			}
+
+			juice_agent_t *agent = lookup_agent(registry, msg, &src);
 			if (!agent || !is_ready(agent)) {
 				JLOG_DEBUG("Agent not found for incoming datagram, dropping");
 				continue;
 			}
 
 			conn_impl_t *conn_impl = agent->conn_impl;
-			if (agent_conn_recv(agent, buffer, (size_t)ret, &src) != 0) {
+			if (agent_conn_recv(agent, buffer, (size_t)ret, &src, msg) != 0) {
 				JLOG_WARN("Agent receive failed");
 				conn_impl->finished = true;
 				continue;

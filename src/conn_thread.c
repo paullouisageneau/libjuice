@@ -78,7 +78,7 @@ int conn_thread_process(juice_agent_t *agent, struct pollfd *pfd) {
 		addr_record_t src;
 		int ret;
 		while ((ret = conn_thread_recv(conn_impl->sock, buffer, BUFFER_SIZE, &src)) > 0) {
-			if (agent_conn_recv(agent, buffer, (size_t)ret, &src) != 0) {
+			if (agent_conn_recv(agent, buffer, (size_t)ret, &src, NULL) != 0) {
 				JLOG_WARN("Agent receive failed");
 				mutex_unlock(&conn_impl->mutex);
 				return -1;

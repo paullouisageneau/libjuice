@@ -180,13 +180,14 @@ juice_state_t agent_get_state(juice_agent_t *agent);
 int agent_get_selected_candidate_pair(juice_agent_t *agent, ice_candidate_t *local,
                                       ice_candidate_t *remote);
 
-int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src);
+int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
+                    stun_message_t *msg); // msg may be NULL
 int agent_conn_update(juice_agent_t *agent, timestamp_t *next_timestamp);
 int agent_conn_tcp_state(juice_agent_t *agent, const addr_record_t *dst, tcp_state_t state);
 int agent_conn_fail(juice_agent_t *agent);
 
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
-                const addr_record_t *relayed); // relayed may be NULL
+                const addr_record_t *relayed, stun_message_t *msg); // relayed and msg may be NULL
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp);
 void agent_change_state(juice_agent_t *agent, juice_state_t state);
 int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
