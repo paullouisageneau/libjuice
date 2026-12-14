@@ -186,15 +186,18 @@ int udp_recvfrom(socket_t sock, char *buffer, size_t size, addr_record_t *src) {
 			addr_unmap_inet6_v4mapped((struct sockaddr *)&src->addr, &src->len);
 
 		} else if (sockerrno == SECONNRESET || sockerrno == SENETRESET ||
-		           sockerrno == SECONNREFUSED) {
+		           sockerrno == SECONNREFUSED || sockerrno == SEHOSTUNREACH ||
+		           sockerrno == SENETUNREACH) {
 			// On Windows, if a UDP socket receives an ICMP port unreachable response after
 			// sending a datagram, this error is stored, and the next call to recvfrom() returns
 			// WSAECONNRESET (port unreachable) or WSAENETRESET (TTL expired).
+			// On macOS and the BSDs, the same goes for a datagram that could not be delivered
+			// (no route, or an ICMP host or network unreachable response): the next call to
+			// recvfrom() returns EHOSTUNREACH or ENETUNREACH. Each concerns the one destination
+			// a datagram was sent to, not the socket, and a destination that does not answer is
+			// already dealt with by the agent's timeouts.
 			// Therefore, it may be ignored.
-			JLOG_DEBUG("Ignoring %s returned by recvfrom",
-			           sockerrno == SECONNRESET
-			               ? "ECONNRESET"
-			               : (sockerrno == SENETRESET ? "ENETRESET" : "ECONNREFUSED"));
+			JLOG_DEBUG("Ignoring errno=%d returned by recvfrom", sockerrno);
 			continue;
 		} else if (sockerrno == SEMSGSIZE) {
 			// Windows reports a datagram longer than the buffer as an error, where other systems
