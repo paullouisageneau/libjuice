@@ -49,6 +49,35 @@ static int random_bytes(void *buf, size_t size) {
 	return !status ? 0 : -1;
 }
 
+#elif defined(__QNX__) || defined(__QNXNTO__)
+
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static int random_bytes(void *buf, size_t size) {
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		JLOG_WARN("Failed to open /dev/urandom, errno=%d", errno);
+		return -1;
+	}
+	char *bytes = buf;
+	size_t done = 0;
+	while (done < size) {
+		ssize_t ret = read(fd, bytes + done, size - done);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0) {
+			JLOG_WARN("Failed to read from /dev/urandom, errno=%d", errno);
+			close(fd);
+			return -1;
+		}
+		done += (size_t)ret;
+	}
+	close(fd);
+	return 0;
+}
+
 #else
 static int random_bytes(void *buf, size_t size) {
 	(void)buf;
