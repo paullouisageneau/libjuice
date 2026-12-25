@@ -8,8 +8,11 @@
 
 #include "addr.h"
 #include "log.h"
+#include "thread.h"
+#include "timestamp.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 socklen_t addr_get_len(const struct sockaddr *sa) {
@@ -250,37 +253,254 @@ unsigned long addr_hash(const struct sockaddr *sa, bool with_port) {
 	return hash;
 }
 
+#ifndef JUICE_RESOLVER_CACHE_TIMEOUT
+#define JUICE_RESOLVER_CACHE_TIMEOUT 1200
+#endif
+
+#if JUICE_RESOLVER_CACHE_TIMEOUT > 0
+#define RESOLVER_CACHE_MAX_ENTRIES 700
+
+typedef struct resolver_cache_entry {
+	char *hostname;
+	int socktype;
+	timestamp_t timestamp;
+	int records_count;
+	addr_record_t *records;
+} resolver_cache_entry_t;
+
+static resolver_cache_entry_t resolver_cache[RESOLVER_CACHE_MAX_ENTRIES];
+static mutex_t resolver_cache_mutex = MUTEX_INITIALIZER;
+
+static void resolver_cache_clear_entry(resolver_cache_entry_t *entry) {
+	free(entry->hostname);
+	free(entry->records);
+	memset(entry, 0, sizeof(*entry));
+}
+
+static uint64_t resolver_cache_elapsed(timestamp_t timestamp) {
+	timestamp_t now = current_timestamp();
+#ifdef _WIN32
+	return (uint32_t)((uint32_t)now - (uint32_t)timestamp);
+#else
+	return now >= timestamp ? (uint64_t)(now - timestamp) : 0;
+#endif
+}
+
+static bool resolver_cache_port(const char *service, uint16_t *port) {
+	if (!service || !*service)
+		return false;
+	char *end = NULL;
+	unsigned long value = strtoul(service, &end, 10);
+	if (!end || *end || value > 65535)
+		return false;
+	*port = (uint16_t)value;
+	return true;
+}
+
+#endif
+
+static bool resolver_cache_lookup(const char *hostname, const char *service, int socktype,
+                                  addr_record_t *records, size_t count, int *records_count) {
+#if JUICE_RESOLVER_CACHE_TIMEOUT > 0
+	uint16_t port;
+	if (!resolver_cache_port(service, &port))
+		return false;
+	const uint64_t timeout = (uint64_t)JUICE_RESOLVER_CACHE_TIMEOUT * 1000;
+	bool found = false;
+	mutex_lock(&resolver_cache_mutex);
+	for (size_t i = 0; i < RESOLVER_CACHE_MAX_ENTRIES; ++i) {
+		resolver_cache_entry_t *entry = resolver_cache + i;
+		if (!entry->hostname || entry->socktype != socktype ||
+		    strcmp(entry->hostname, hostname) != 0)
+			continue;
+
+		uint64_t lifetime = entry->records_count < 0 ? timeout / 8 : timeout;
+		if (resolver_cache_elapsed(entry->timestamp) < lifetime) {
+			if (entry->records_count > 0 && records) {
+				size_t copy_count = (size_t)entry->records_count < count
+				                        ? (size_t)entry->records_count
+				                        : count;
+				memcpy(records, entry->records, copy_count * sizeof(addr_record_t));
+				for (size_t j = 0; j < copy_count; ++j)
+					addr_set_port((struct sockaddr *)&records[j].addr, port);
+			}
+			*records_count = entry->records_count;
+			found = true;
+		} else {
+			resolver_cache_clear_entry(entry);
+		}
+		break;
+	}
+	mutex_unlock(&resolver_cache_mutex);
+	return found;
+#else
+	(void)hostname;
+	(void)service;
+	(void)socktype;
+	(void)records;
+	(void)count;
+	(void)records_count;
+	return false;
+#endif
+}
+
+static void resolver_cache_store(const char *hostname, const char *service, int socktype,
+                                 const addr_record_t *records, int records_count) {
+#if JUICE_RESOLVER_CACHE_TIMEOUT > 0
+	uint16_t port;
+	if (!resolver_cache_port(service, &port))
+		return;
+	char *hostname_copy = malloc(strlen(hostname) + 1);
+	addr_record_t *records_copy = NULL;
+	if (records_count > 0)
+		records_copy = malloc((size_t)records_count * sizeof(addr_record_t));
+	if (!hostname_copy || (records_count > 0 && !records_copy)) {
+		free(hostname_copy);
+		free(records_copy);
+		return;
+	}
+	strcpy(hostname_copy, hostname);
+	if (records_count > 0) {
+		memcpy(records_copy, records, (size_t)records_count * sizeof(addr_record_t));
+		for (int i = 0; i < records_count; ++i)
+			addr_set_port((struct sockaddr *)&records_copy[i].addr, 0);
+	}
+
+	mutex_lock(&resolver_cache_mutex);
+	resolver_cache_entry_t *slot = NULL;
+	resolver_cache_entry_t *oldest = resolver_cache;
+	for (size_t i = 0; i < RESOLVER_CACHE_MAX_ENTRIES; ++i) {
+		resolver_cache_entry_t *entry = resolver_cache + i;
+		if (entry->hostname && entry->socktype == socktype &&
+		    strcmp(entry->hostname, hostname) == 0) {
+			slot = entry;
+			break;
+		}
+		if (!entry->hostname) {
+			slot = entry;
+			break;
+		}
+		if (resolver_cache_elapsed(entry->timestamp) >
+		    resolver_cache_elapsed(oldest->timestamp))
+			oldest = entry;
+	}
+	if (!slot)
+		slot = oldest;
+	resolver_cache_clear_entry(slot);
+	slot->hostname = hostname_copy;
+	slot->socktype = socktype;
+	slot->timestamp = current_timestamp();
+	slot->records_count = records_count;
+	slot->records = records_copy;
+	mutex_unlock(&resolver_cache_mutex);
+#else
+	(void)hostname;
+	(void)service;
+	(void)socktype;
+	(void)records;
+	(void)records_count;
+#endif
+}
+
+
+#ifdef JUICE_TESTS
+int addr_resolver_cache_test(void) {
+#if JUICE_RESOLVER_CACHE_TIMEOUT > 0
+	addr_record_t source, result;
+	memset(&source, 0, sizeof(source));
+	struct sockaddr_in *sin = (struct sockaddr_in *)&source.addr;
+	sin->sin_family = AF_INET;
+	sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	source.len = sizeof(*sin);
+	source.socktype = SOCK_DGRAM;
+	resolver_cache_store("libjuice-cache-test.invalid", "3479", SOCK_DGRAM, &source, 1);
+
+	int count = addr_resolve("libjuice-cache-test.invalid", "3480", SOCK_DGRAM, &result, 1);
+	if (count != 1 || result.addr.ss_family != AF_INET ||
+	    addr_get_port((const struct sockaddr *)&result.addr) != 3480)
+		return -1;
+
+	resolver_cache_store("libjuice-negative-test.invalid", "3479", SOCK_DGRAM, NULL, -1);
+	if (!resolver_cache_lookup("libjuice-negative-test.invalid", "3479", SOCK_DGRAM,
+	                           NULL, 0, &count) ||
+	    count != -1)
+		return -1;
+#endif
+	return 0;
+}
+#endif
+
 int addr_resolve(const char *hostname, const char *service, int socktype, addr_record_t *records,
                  size_t count) {
-	addr_record_t *end = records + count;
+	int cached_count = 0;
+	if (resolver_cache_lookup(hostname, service, socktype, records, count, &cached_count))
+		return cached_count;
 
 	struct addrinfo hints;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = socktype;
 	hints.ai_protocol = socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
-#ifdef AI_ADDRCONFIG
+#if defined(AI_ADDRCONFIG) && !defined(_WIN32)
 	hints.ai_flags = AI_ADDRCONFIG;
 #endif
 	struct addrinfo *ai_list = NULL;
-	if (getaddrinfo(hostname, service, &hints, &ai_list)) {
-		JLOG_WARN("Address resolution failed for %s:%s", hostname, service);
+	int error = getaddrinfo(hostname, service, &hints, &ai_list);
+	if (error) {
+		JLOG_WARN("Address resolution failed for %s:%s (getaddrinfo error %d)",
+		          hostname, service ? service : "", error);
+		if (error == EAI_NONAME)
+			resolver_cache_store(hostname, service, socktype, NULL, -1);
 		return -1;
 	}
 
+#if JUICE_RESOLVER_CACHE_TIMEOUT > 0
+	uint16_t port;
+	if (resolver_cache_port(service, &port)) {
+		int ret = 0;
+		for (struct addrinfo *ai = ai_list; ai; ai = ai->ai_next)
+			if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6)
+				++ret;
+
+		addr_record_t *resolved_records =
+		    ret > 0 ? malloc((size_t)ret * sizeof(addr_record_t)) : NULL;
+		if (ret == 0 || resolved_records) {
+			int index = 0;
+			for (struct addrinfo *ai = ai_list; ai; ai = ai->ai_next) {
+				if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
+					continue;
+
+				addr_record_t *record = resolved_records + index;
+				memset(record, 0, sizeof(*record));
+				memcpy(&record->addr, ai->ai_addr, ai->ai_addrlen);
+				record->len = (socklen_t)ai->ai_addrlen;
+				record->socktype = socktype;
+				if (records && (size_t)index < count)
+					records[index] = *record;
+				++index;
+			}
+
+			freeaddrinfo(ai_list);
+			if (ret > 0)
+				resolver_cache_store(hostname, service, socktype, resolved_records, ret);
+			free(resolved_records);
+			return ret;
+		}
+		free(resolved_records);
+	}
+#endif
+
 	int ret = 0;
 	for (struct addrinfo *ai = ai_list; ai; ai = ai->ai_next) {
-		if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6) {
-			++ret;
-			if (records != end) {
-				memcpy(&records->addr, ai->ai_addr, ai->ai_addrlen);
-				records->len = (socklen_t)ai->ai_addrlen;
-				records->socktype = socktype;
-				++records;
-			}
+		if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
+			continue;
+		if (records && (size_t)ret < count) {
+			memcpy(&records[ret].addr, ai->ai_addr, ai->ai_addrlen);
+			records[ret].len = (socklen_t)ai->ai_addrlen;
+			records[ret].socktype = socktype;
 		}
+		++ret;
 	}
-
 	freeaddrinfo(ai_list);
 	return ret;
 }
