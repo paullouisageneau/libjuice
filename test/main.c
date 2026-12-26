@@ -23,6 +23,7 @@ int test_turn(void);
 int test_conflict(void);
 int test_nomination_repeated(void);
 int test_bind(void);
+int test_release_socket(void);
 int test_ufrag(void);
 int test_stun_unhandled(void);
 int test_stun_unhandled_multiple(void);
@@ -116,6 +117,12 @@ int main(int argc, char **argv) {
 	printf("\nRunning connectivity test with bind address...\n");
 	if (test_bind()) {
 		fprintf(stderr, "Connectivity test with bind address failed\n");
+		return -1;
+	}
+
+	printf("\nRunning release socket test...\n");
+	if (test_release_socket()) {
+		fprintf(stderr, "Release socket test failed\n");
 		return -1;
 	}
 

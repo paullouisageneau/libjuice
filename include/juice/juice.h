@@ -121,6 +121,16 @@ typedef struct juice_config {
 JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
 JUICE_EXPORT void juice_destroy(juice_agent_t *agent);
 
+// Destroys the agent like juice_destroy(), but keeps its UDP socket open and returns it in
+// *socket_out (a descriptor, or a SOCKET on Windows). The caller owns it and must close it.
+// It is the socket the agent has been using, bound to the same port, so a mapping a NAT made for
+// it stays valid; datagrams that have arrived and were not read yet are still queued on it.
+// The socket is left as libjuice configured it, in particular non-blocking.
+// On failure the agent is left as it was and must still be destroyed with juice_destroy().
+// Available in JUICE_CONCURRENCY_MODE_POLL only, otherwise it returns JUICE_ERR_NOT_AVAIL.
+// Like juice_destroy(), it must not be called from one of the agent's callbacks.
+JUICE_EXPORT int juice_release_socket(juice_agent_t *agent, uintptr_t *socket_out);
+
 JUICE_EXPORT int juice_gather_candidates(juice_agent_t *agent);
 JUICE_EXPORT int juice_get_local_description(juice_agent_t *agent, char *buffer, size_t size);
 JUICE_EXPORT int juice_set_remote_description(juice_agent_t *agent, const char *sdp);

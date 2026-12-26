@@ -30,6 +30,18 @@ JUICE_EXPORT void juice_destroy(juice_agent_t *agent) {
 		agent_destroy(agent);
 }
 
+JUICE_EXPORT int juice_release_socket(juice_agent_t *agent, uintptr_t *socket_out) {
+	if (!agent || !socket_out)
+		return JUICE_ERR_INVALID;
+
+	socket_t sock;
+	if (agent_release_socket(agent, &sock) < 0)
+		return JUICE_ERR_NOT_AVAIL;
+
+	*socket_out = (uintptr_t)sock;
+	return JUICE_ERR_SUCCESS;
+}
+
 JUICE_EXPORT int juice_gather_candidates(juice_agent_t *agent) {
 	if (!agent)
 		return JUICE_ERR_INVALID;
