@@ -8,6 +8,10 @@
 
 #include "juice/juice.h"
 
+#ifdef __APPLE__
+#include "udp.h"
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,7 +42,34 @@ static void on_gathering_done2(juice_agent_t *agent, void *user_ptr);
 static void on_recv1(juice_agent_t *agent, const char *data, size_t size, void *user_ptr);
 static void on_recv2(juice_agent_t *agent, const char *data, size_t size, void *user_ptr);
 
+#ifdef __APPLE__
+// A dual-stack wildcard must not claim an IPv4 listener's port. Force the
+// collision rather than depending on two ephemeral allocations matching.
+static int test_occupied_ipv4_port(void) {
+	udp_socket_config_t ipv4 = {.bind_address = "0.0.0.0"};
+	socket_t listener = udp_create_socket(&ipv4);
+	if (listener == INVALID_SOCKET)
+		return -1;
+
+	uint16_t port = udp_get_port(listener);
+	udp_socket_config_t config = {.port_begin = port, .port_end = port};
+	socket_t sock = udp_create_socket(&config);
+	closesocket(listener);
+	if (sock != INVALID_SOCKET) {
+		closesocket(sock);
+		fprintf(stderr, "UDP wildcard bind succeeded on an occupied IPv4 port\n");
+		return -1;
+	}
+	return port ? 0 : -1;
+}
+#endif
+
 int test_bind() {
+#ifdef __APPLE__
+	if (test_occupied_ipv4_port())
+		return -1;
+#endif
+
 	juice_set_log_level(JUICE_LOG_LEVEL_DEBUG);
 
 	// Agent 1: Create agent
