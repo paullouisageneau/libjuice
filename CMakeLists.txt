@@ -127,6 +127,11 @@ if(WIN32)
 		bcrypt)
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+	target_link_libraries(juice PRIVATE socket)
+	target_link_libraries(juice-static PRIVATE socket)
+endif()
+
 if (USE_NETTLE)
 	find_package(Nettle REQUIRED)
     target_compile_definitions(juice PRIVATE USE_NETTLE=1)
