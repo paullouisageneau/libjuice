@@ -12,6 +12,8 @@ option(WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(FUZZER "Enable oss-fuzz fuzzing" OFF)
 option(CLANG_TIDY "Enable clang-tidy" OFF)
 
+set(RESOLVER_CACHE_TIMEOUT 1200 CACHE STRING "DNS resolver cache timeout in seconds (0 disables caching)")
+
 # Mitigations
 option(DISABLE_CONSENT_FRESHNESS "Disable RFC 7675 Consent Freshness" OFF)
 option(ENABLE_LOCALHOST_ADDRESS "List localhost addresses in candidates" OFF)
@@ -87,6 +89,7 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/bind.c
 	${CMAKE_CURRENT_SOURCE_DIR}/test/ufrag.c
 	${CMAKE_CURRENT_SOURCE_DIR}/test/tcp.c
+	${CMAKE_CURRENT_SOURCE_DIR}/test/resolver.c
 )
 source_group("Test Files" FILES "${TESTS_SOURCES}")
 
@@ -105,7 +108,7 @@ target_include_directories(juice PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_include_directories(juice PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/juice)
 target_include_directories(juice PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(juice PRIVATE $<$<CONFIG:Release>:RELEASE=1>)
+target_compile_definitions(juice PRIVATE $<$<CONFIG:Release>:RELEASE=1> JUICE_RESOLVER_CACHE_TIMEOUT=${RESOLVER_CACHE_TIMEOUT})
 target_link_libraries(juice PRIVATE Threads::Threads)
 
 add_library(juice-static STATIC EXCLUDE_FROM_ALL ${LIBJUICE_SOURCES})
@@ -115,7 +118,7 @@ target_include_directories(juice-static PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_include_directories(juice-static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/juice)
 target_include_directories(juice-static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(juice-static PRIVATE $<$<CONFIG:Release>:RELEASE=1>)
+target_compile_definitions(juice-static PRIVATE $<$<CONFIG:Release>:RELEASE=1> JUICE_RESOLVER_CACHE_TIMEOUT=${RESOLVER_CACHE_TIMEOUT})
 target_link_libraries(juice-static PRIVATE Threads::Threads)
 
 if(WIN32)
@@ -233,6 +236,7 @@ endif()
 
 # Tests
 if(NOT NO_TESTS)
+	target_compile_definitions(juice-static PRIVATE JUICE_TESTS)
 	add_executable(juice-tests ${TESTS_SOURCES})
 	target_include_directories(juice-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 	target_include_directories(juice-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/juice)

@@ -9,6 +9,7 @@
 #include "juice/juice.h"
 
 #include <stdio.h>
+#include <string.h>
 
 int test_crc32(void);
 int test_base64(void);
@@ -31,6 +32,7 @@ int test_stun_unhandled_unhandle(void);
 int test_tcp(void);
 int test_tcp_bad_candidate(void);
 int test_tcp_pending_connect(void);
+int test_resolver_cache(void);
 
 #ifndef NO_SERVER
 int test_server(void);
@@ -38,6 +40,8 @@ int test_server(void);
 
 int main(int argc, char **argv) {
 	juice_set_log_level(JUICE_LOG_LEVEL_WARN);
+
+
 
 	printf("\nRunning CRC32 implementation test...\n");
 	if (test_crc32()) {
@@ -62,6 +66,18 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "Candidates gathering test failed\n");
 		return -1;
 	}
+
+	printf("\nRunning DNS resolver cache test...\n");
+	// Keep a juice agent alive while resolving: it owns Winsock initialization on Windows.
+	juice_config_t resolver_config;
+	memset(&resolver_config, 0, sizeof(resolver_config));
+	juice_agent_t *resolver_agent = juice_create(&resolver_config);
+	if (!resolver_agent || test_resolver_cache()) {
+		fprintf(stderr, "DNS resolver cache test failed\n");
+		juice_destroy(resolver_agent);
+		return -1;
+	}
+	juice_destroy(resolver_agent);
 
 	printf("\nRunning early STUN / late remote SDP test...\n");
 	if (test_remote_description_early_stun()) {
