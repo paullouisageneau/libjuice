@@ -44,6 +44,48 @@ static uint16_t get_next_port_in_range(uint16_t begin, uint16_t end) {
 	return next;
 }
 
+static int bind_udp_socket(socket_t sock, const struct sockaddr *addr, socklen_t len) {
+#ifndef __APPLE__
+	return bind(sock, addr, len);
+#else
+	if (addr->sa_family != AF_INET6)
+		return bind(sock, addr, len);
+
+	struct sockaddr_in6 addr6 = *(const struct sockaddr_in6 *)addr;
+	if (!IN6_IS_ADDR_UNSPECIFIED(&addr6.sin6_addr))
+		return bind(sock, addr, len);
+
+	// Darwin can bind a dual-stack wildcard to a port already used by an IPv4
+	// socket, which then receives the IPv4 packets. Reserve the port in IPv4
+	// first and hold it until the dual-stack bind completes.
+	socket_t guard = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (guard == INVALID_SOCKET) {
+		if (errno == EAFNOSUPPORT)
+			return bind(sock, addr, len);
+		return -1;
+	}
+
+	struct sockaddr_in addr4 = {0};
+	addr4.sin_len = sizeof(addr4);
+	addr4.sin_family = AF_INET;
+	addr4.sin_port = addr6.sin6_port;
+	int ret = bind(guard, (const struct sockaddr *)&addr4, sizeof(addr4));
+	if (ret == 0 && addr4.sin_port == 0) {
+		socklen_t size = sizeof(addr4);
+		ret = getsockname(guard, (struct sockaddr *)&addr4, &size);
+	}
+	if (ret == 0) {
+		addr6.sin6_port = addr4.sin_port;
+		ret = bind(sock, (const struct sockaddr *)&addr6, sizeof(addr6));
+	}
+
+	int err = errno;
+	closesocket(guard);
+	errno = err;
+	return ret;
+#endif
+}
+
 static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
                                            const struct addrinfo *ai) {
 	// Create socket
@@ -91,7 +133,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 
 	// Bind it
 	if (config->port_begin == 0 && config->port_end == 0) {
-		if (bind(sock, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0) {
+		if (bind_udp_socket(sock, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0) {
 			JLOG_DEBUG("UDP socket bound to %s:%hu",
 			           config->bind_address ? config->bind_address : "any", udp_get_port(sock));
 			return sock;
@@ -106,7 +148,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 		memcpy(&addr, ai->ai_addr, addrlen);
 		addr_set_port((struct sockaddr *)&addr, port);
 
-		if (bind(sock, (struct sockaddr *)&addr, addrlen) == 0) {
+		if (bind_udp_socket(sock, (struct sockaddr *)&addr, addrlen) == 0) {
 			JLOG_DEBUG("UDP socket bound to %s:%hu",
 			           config->bind_address ? config->bind_address : "any", port);
 			return sock;
@@ -123,7 +165,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 		do {
 			uint16_t port = get_next_port_in_range(config->port_begin, config->port_end);
 			addr_set_port((struct sockaddr *)&addr, port);
-			if (bind(sock, (struct sockaddr *)&addr, addrlen) == 0) {
+			if (bind_udp_socket(sock, (struct sockaddr *)&addr, addrlen) == 0) {
 				JLOG_DEBUG("UDP socket bound to %s:%hu",
 				           config->bind_address ? config->bind_address : "any", port);
 				return sock;
