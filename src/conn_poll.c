@@ -252,7 +252,7 @@ void conn_poll_process_udp(juice_agent_t *agent, struct pollfd *pfd) {
 				break;
 			}
 
-			if (agent_conn_recv(agent, buffer, (size_t)ret, &src) != 0) {
+			if (agent_conn_recv(agent, buffer, (size_t)ret, &src, NULL) != 0) {
 				JLOG_WARN("Agent receive failed");
 				conn_impl->state = CONN_STATE_FINISHED;
 				break;
@@ -362,7 +362,8 @@ void conn_poll_process_tcp(juice_agent_t *agent, struct pollfd *pfd) {
 				break;
 			}
 
-			if (agent_conn_recv(agent, context->buffer, (size_t)ret, &conn_impl->tcp_dst) != 0) {
+			if (agent_conn_recv(agent, context->buffer, (size_t)ret, &conn_impl->tcp_dst, NULL) !=
+			    0) {
 				JLOG_WARN("Agent receive failed");
 				conn_impl->state = CONN_STATE_FINISHED;
 				break;

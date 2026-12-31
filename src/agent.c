@@ -787,8 +787,9 @@ int agent_conn_update(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	return agent_bookkeeping(agent, next_timestamp);
 }
 
-int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src) {
-	agent_input(agent, buf, len, src, NULL);
+int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
+                    stun_message_t *msg) {
+	agent_input(agent, buf, len, src, NULL, msg);
 	return 0; // ignore errors
 }
 
@@ -799,13 +800,13 @@ int agent_conn_fail(juice_agent_t *agent) {
 }
 
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
-                const addr_record_t *relayed) {
+                const addr_record_t *relayed, stun_message_t *msg) {
 	JLOG_VERBOSE("Received datagram, size=%d", len);
 
 	if (agent->state == JUICE_STATE_DISCONNECTED || agent->state == JUICE_STATE_GATHERING)
 		return 0;
 
-	if (is_stun_datagram(buf, len)) {
+	if (msg || is_stun_datagram(buf, len)) {
 		if (JLOG_DEBUG_ENABLED) {
 			char src_str[ADDR_MAX_STRING_LEN];
 			addr_record_to_string(src, src_str, ADDR_MAX_STRING_LEN);
@@ -817,12 +818,15 @@ int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t
 				JLOG_DEBUG("Received STUN datagram from %s", src_str);
 			}
 		}
-		stun_message_t msg;
-		if (stun_read(buf, len, &msg) < 0) {
-			JLOG_ERROR("STUN message reading failed");
-			return -1;
+		stun_message_t read_msg;
+		if (!msg) {
+			if (stun_read(buf, len, &read_msg) < 0) {
+				JLOG_ERROR("STUN message reading failed");
+				return -1;
+			}
+			msg = &read_msg;
 		}
-		return agent_dispatch_stun(agent, buf, len, &msg, src, relayed);
+		return agent_dispatch_stun(agent, buf, len, msg, src, relayed);
 	}
 
 	if (JLOG_DEBUG_ENABLED) {
@@ -2269,7 +2273,7 @@ int agent_process_turn_data(juice_agent_t *agent, const stun_message_t *msg,
 		return -1;
 	}
 	const addr_record_t *peer = msg->peers;
-	return agent_input(agent, (char *)msg->data, msg->data_size, peer, &entry->relayed);
+	return agent_input(agent, (char *)msg->data, msg->data_size, peer, &entry->relayed, NULL);
 }
 
 int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, char *buf,
@@ -2296,7 +2300,7 @@ int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, 
 		return -1;
 	}
 
-	return agent_input(agent, buf, length, &src, &entry->relayed);
+	return agent_input(agent, buf, length, &src, &entry->relayed, NULL);
 }
 
 int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record) {
